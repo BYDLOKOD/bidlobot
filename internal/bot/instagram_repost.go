@@ -88,11 +88,14 @@ var instagramHosts = map[string]struct{}{
 // igPostURL's caller).
 var instagramURLRe = regexp.MustCompile(`(?i)\b((?:https?://)?(?:www\.|m\.)?(?:instagram\.com|instagr\.am)[/\S]*[^\s<>"')\]]*)`)
 
-// igPostPathRe validates the path of an Instagram permalink and captures
-// the kind and shortcode. reel/reels/tv are video permalinks; p is any
-// post - the download decides what it holds. A profile, /stories/... or
+// igPostPathRe validates the path of an Instagram permalink. reel/reels/tv
+// are video permalinks; p is any post - the download decides what it
+// holds. The optional share/ segment is the in-app Share button's opaque
+// form (/share/reel/<token>): the token is not the shortcode, so the path
+// must reach yt-dlp untouched and let its generic extractor follow the
+// redirect to the canonical permalink. A profile, /stories/... or
 // /explore/... path never matches.
-var igPostPathRe = regexp.MustCompile(`^/(reel|reels|tv|p)/([A-Za-z0-9_-]+)`)
+var igPostPathRe = regexp.MustCompile(`^/(?:share/)?(?:reel|reels|tv|p)/[A-Za-z0-9_-]+`)
 
 // isInstagramHost normalizes host and checks the exact allowlist.
 func isInstagramHost(host string) bool {
@@ -101,14 +104,16 @@ func isInstagramHost(host string) bool {
 
 // instagramPostURL reports whether raw is an Instagram post permalink and
 // returns the link to hand to yt-dlp. The host is normalised to
-// https://www.instagram.com: the extractor's _VALID_URL accepts only that
-// host (neither m. nor the instagr.am legacy domain), and a link it does not
-// match falls through to the generic extractor, which spends the whole retry
-// ladder before failing into the queue. Measured 2026-09-25 on yt-dlp
-// 2026.08.19: instagr.am/p/<code> reached [generic] and failed on the
-// network, m.instagram.com/reel/<code> reached [generic] first and delegated
-// to [Instagram] only after fetching the page. The query is kept - the app's
-// share links carry ?igsh=, which yt-dlp ignores.
+// https://www.instagram.com: the Instagram extractor's _VALID_URL accepts
+// only that host (neither m. nor the instagr.am legacy domain). Canonical
+// permalinks then match the extractor directly; /share/... links are
+// deliberately rejected by its negative lookahead, so the generic
+// extractor follows the redirect to the canonical permalink and delegates.
+// Measured 2026-09-25 on yt-dlp 2026.08.19: instagr.am/p/<code> reached
+// [generic] and failed on the network, m.instagram.com/reel/<code> reached
+// [generic] first and delegated to [Instagram] only after fetching the
+// page. The query is kept - the app's share links carry ?igsh=, which
+// yt-dlp ignores.
 func instagramPostURL(raw string) (string, bool) {
 	if raw == "" {
 		return "", false

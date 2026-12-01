@@ -12,7 +12,7 @@ touches:
   - cmd/bidlobot/config.go
   - cmd/bidlobot/main.go
 written: 2026-09-25
-updated: 2026-10-16
+updated: 2026-12-01
 ---
 
 # Instagram reel/post repost
@@ -41,14 +41,26 @@ populates it for `text_link` only), so bare links are found by
 
 Host ∈ {instagram.com, instagr.am} after lower-casing, dropping the port
 and stripping a `www.` or `m.` prefix (`hostAllowed`, shared with the
-TikTok detector). The path must match `^/(reel|reels|tv|p)/<shortcode>`,
-so profile, `/stories/...` and `/explore/...` links are ignored. The
-`?igsh=` share parameter is kept - yt-dlp ignores it. The link handed to
-the downloader is rewritten to `https://www.instagram.com<path>`, because
-the extractor's `_VALID_URL` matches only that host: an `m.` or
-`instagr.am` link reaches the generic extractor instead, spends the whole
-retry ladder and lands in the queue (measured 2026-09-25 on yt-dlp
-2026.08.19).
+TikTok detector). The path must match
+`^/(share/)?(reel|reels|tv|p)/<token>`, so profile, `/stories/...` and
+`/explore/...` links are ignored. The `?igsh=` share parameter is kept -
+yt-dlp ignores it. The link handed to the downloader is rewritten to
+`https://www.instagram.com<path>`, because the Instagram extractor's
+`_VALID_URL` matches only that host: an `m.` or `instagr.am` link reaches
+the generic extractor instead, spends the whole retry ladder and lands in
+the queue (measured 2026-09-25 on yt-dlp 2026.08.19).
+
+The in-app **Share** button emits an opaque `/share/<kind>/<token>` link;
+the token is not the shortcode. The Instagram extractor deliberately
+rejects `/share/` URLs (negative lookahead in `_VALID_URL`, added upstream
+in yt-dlp#11677), so the generic extractor fetches the link, follows its
+redirect to `/reel/<shortcode>/`, and re-dispatches to the Instagram
+extractor. The bot therefore accepts the share path, passes the path
+through untouched, and normalises only the host; `--proxy` and
+`--cookies` apply to the redirect request because yt-dlp applies them to
+every request. Upstream evidence: yt-dlp#11630 -
+`instagram.com/share/reel/_69O6RoGd` redirects to
+`instagram.com/reel/DB0YWyzPdcX/`.
 
 Exclusions (shared `repostableSender`): bots, anonymous admins,
 `sender_chat` (linked channel), messages without a sender - plus
@@ -160,7 +172,6 @@ deferred queue" instead of refusing to start.
 - Reply/forward context is lost on the repost.
 - `text_link` entity URL is used for the download, but the inline text is
   not rewritten (UTF-16 offset problem, same as the YT sanitizer).
-- `instagram.com/share/reel/<token>` share links are not resolved.
 - The Instagram author handle is not added to the caption (attribution is
   the Telegram sender, as on the TikTok path).
 
@@ -173,8 +184,21 @@ this pipeline with the yt-dlp binary swapped per run:
 | yt-dlp | result |
 |--------|--------|
 | 2026.03.17 (the previous pin, sha256-checked against the Dockerfile) | no file: `[Instagram] ... Requested content is not available, rate-limit reached or login required`; the pipeline queued the job and sent nothing |
-| 2026.07.04 (the pin now) | 2396150-byte mp4; reposted, original deleted, queue empty |
+| 2026.07.04 (the pin at measurement time) | 2396150-byte mp4; reposted, original deleted, queue empty |
 | 2026.08.19 (the measurement build) | 2396150-byte mp4, same outcome |
+
+The pin has since moved to 2026.10.26 (commit b27b653, the TikTok
+regression fix). That release keeps the same Instagram extractor; the
+share-link route below depends only on its `_VALID_URL` negative lookahead
+and the generic extractor's redirect re-dispatch, both present in the
+pinned source. No live Instagram post has been re-measured from this egress
+since the bump.
+
+Share-link handling was added 2026-12-01 without a live Instagram check
+from this egress (Instagram TCP is reset here). The contract rests on the
+upstream redirect documented in yt-dlp#11630 and on the generic-extractor
+re-dispatch path; run one live `/share/reel/<token>` repost where Instagram
+is reachable before relying on it.
 
 The production container was measured after the 2026-09-25 deploy: it runs
 yt-dlp 2026.07.04, the new code is in the running binary, and it downloaded
