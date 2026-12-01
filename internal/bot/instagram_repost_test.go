@@ -49,7 +49,8 @@ func TestInstagramDecision(t *testing.T) {
 		{name: "share reel link with query", msg: igTestMessage("https://www.instagram.com/share/reel/BAqWzLx1E2/?igsh=MWZq"), want: true},
 		{name: "share post link", msg: igTestMessage("https://www.instagram.com/share/p/BBFVaX2n1Y/"), want: true},
 		{name: "share tv link", msg: igTestMessage("https://www.instagram.com/share/tv/AbC_123/"), want: true},
-		{name: "share link without a kind", msg: igTestMessage("https://www.instagram.com/share/BAqWzLx1E2/"), want: false},
+		{name: "short share link from Instagram", msg: igTestMessage("https://www.instagram.com/share/BAa--6Jbwq"), want: true},
+		{name: "share link without a token", msg: igTestMessage("https://www.instagram.com/share/"), want: false},
 		{name: "share link with an unknown kind", msg: igTestMessage("https://www.instagram.com/share/story/BAqWzLx1E2/"), want: false},
 		{name: "share token followed by another path segment", msg: igTestMessage("https://www.instagram.com/share/reel/AbC_123/details"), want: false},
 		{name: "share token followed by an invalid character", msg: igTestMessage("https://www.instagram.com/share/reel/AbC_123.extra"), want: false},
@@ -725,7 +726,7 @@ func TestInstagramPostURLNormalisation(t *testing.T) {
 		{"https://www.instagram.com/share/reel/BAqWzLx1E2/?igsh=MWZq", "https://www.instagram.com/share/reel/BAqWzLx1E2/?igsh=MWZq", true},
 		{"https://m.instagram.com/share/p/BBFVaX2n1Y/", "https://www.instagram.com/share/p/BBFVaX2n1Y/", true},
 		{"instagr.am/share/tv/AbC_123/", "https://www.instagram.com/share/tv/AbC_123/", true},
-		{"https://www.instagram.com/share/BAqWzLx1E2/", "", false},
+		{"https://m.instagram.com/share/BAa--6Jbwq/?igsh=MWZq", "https://www.instagram.com/share/BAa--6Jbwq/?igsh=MWZq", true},
 		{"https://www.instagram.com/stories/someuser/123/", "", false},
 		{"https://instagram.com.evil.example/reel/C8bXvT1J9yQ/", "", false},
 		{"", "", false},
@@ -794,7 +795,7 @@ func TestDispatchInstagramSlotBusyQueues(t *testing.T) {
 	q := newSigQueue()
 	a := &App{sender: &recordMessageSender{}, log: testLogger(), deferredQ: q}
 
-	const wantURL = "https://www.instagram.com/share/reel/BAqWzLx1E2/?igsh=MWZq"
+	const wantURL = "https://www.instagram.com/share/BAa--6Jbwq"
 	a.dispatchInstagram(igTestMessage(wantURL))
 
 	select {

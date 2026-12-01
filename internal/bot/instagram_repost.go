@@ -86,7 +86,7 @@ var instagramHosts = map[string]struct{}{
 var instagramURLRe = regexp.MustCompile(`(?i)(?:^|[\s<>"'(\[])((?:https?://)?(?:www\.|m\.)?(?:instagram\.com|instagr\.am)[^\s<>"'()\[\]]*)`)
 
 // Share tokens are opaque: yt-dlp must receive the share path to resolve it.
-var igPostPathRe = regexp.MustCompile(`^/(?:share/)?(?:reel|reels|tv|p)/[A-Za-z0-9_-]+/?$`)
+var igPostPathRe = regexp.MustCompile(`^/(?:share/(?:reel/|reels/|tv/|p/)?|reel/|reels/|tv/|p/)[A-Za-z0-9_-]+/?$`)
 
 // isInstagramHost normalizes host and checks the exact allowlist.
 func isInstagramHost(host string) bool {

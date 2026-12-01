@@ -41,13 +41,15 @@ populates it for `text_link` only), so bare links are found by
 
 Host ∈ {instagram.com, instagr.am} after lower-casing, dropping the port
 and stripping a `www.` or `m.` prefix (`hostAllowed`, shared with the
-TikTok detector). The URL must not contain user information. The path must
-be `/(share/)?(reel|reels|tv|p)/<token>` with an optional trailing slash.
+TikTok detector). The URL must not contain user information. Accepted
+paths are `/<kind>/<shortcode>`, `/share/<kind>/<token>` and
+`/share/<token>`, each with an optional trailing slash. The supported
+kinds are `reel`, `reels`, `tv` and `p`.
 The host is rewritten to `www.instagram.com` over HTTPS; the path and
 query (including `igsh`) are passed through to yt-dlp.
 
-The in-app **Share** button emits an opaque `/share/<kind>/<token>` link;
-the token is not the shortcode. The Instagram extractor deliberately
+The in-app **Share** button can emit a share link with or without a kind.
+The share token is not the shortcode. The Instagram extractor deliberately
 rejects `/share/` URLs (negative lookahead in `_VALID_URL`, added upstream
 in yt-dlp#11677), so the generic extractor fetches the link, follows its
 redirect to `/reel/<shortcode>/`, and re-dispatches to the Instagram
