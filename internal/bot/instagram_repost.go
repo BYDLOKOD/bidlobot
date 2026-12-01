@@ -62,9 +62,8 @@ type InstagramDownloadOptions struct {
 // igPermanentMarkers are the yt-dlp sentences that mean "no retry will
 // produce a video": a photo post, an image carousel, or a post Instagram
 // will not describe to an anonymous client (deleted, private, login
-// walled). Measured 2026-09-24 against yt-dlp 2026.08.19; all three are
-// still present in 2026.07.04, the version the image pins (two in the
-// Instagram extractor, "No video formats found!" in YoutubeDL.py). Anything
+// walled). The pinned yt-dlp returns these from the Instagram extractor
+// or from its format selection. Anything
 // else (DNS failure, TLS reset, timeout, HTTP 5xx, rate limit) stays
 // retryable and goes to the deferred queue.
 var igPermanentMarkers = []string{
@@ -82,17 +81,12 @@ var instagramHosts = map[string]struct{}{
 	"instagr.am":    {},
 }
 
-// instagramURLRe finds Instagram links in text. Same conservative shape as
-// tiktokURLRe: a word boundary, an optional scheme and subdomain, then the
-// rest of the token (trailing sentence punctuation is trimmed by
-// igPostURL's caller).
-var instagramURLRe = regexp.MustCompile(`(?i)\b((?:https?://)?(?:www\.|m\.)?(?:instagram\.com|instagr\.am)[/\S]*[^\s<>"')\]]*)`)
+// Start at a text delimiter so a domain embedded in another URL is not
+// treated as a standalone Instagram link.
+var instagramURLRe = regexp.MustCompile(`(?i)(?:^|[\s<>"'(\[])((?:https?://)?(?:www\.|m\.)?(?:instagram\.com|instagr\.am)[^\s<>"'()\[\]]*)`)
 
-// igPostPathRe validates the path of an Instagram permalink and captures
-// the kind and shortcode. reel/reels/tv are video permalinks; p is any
-// post - the download decides what it holds. A profile, /stories/... or
-// /explore/... path never matches.
-var igPostPathRe = regexp.MustCompile(`^/(reel|reels|tv|p)/([A-Za-z0-9_-]+)`)
+// Share tokens are opaque: yt-dlp must receive the share path to resolve it.
+var igPostPathRe = regexp.MustCompile(`^/(?:share/)?(?:reel|reels|tv|p)/[A-Za-z0-9_-]+/?$`)
 
 // isInstagramHost normalizes host and checks the exact allowlist.
 func isInstagramHost(host string) bool {
@@ -100,24 +94,22 @@ func isInstagramHost(host string) bool {
 }
 
 // instagramPostURL reports whether raw is an Instagram post permalink and
-// returns the link to hand to yt-dlp. The host is normalised to
-// https://www.instagram.com: the extractor's _VALID_URL accepts only that
-// host (neither m. nor the instagr.am legacy domain), and a link it does not
-// match falls through to the generic extractor, which spends the whole retry
-// ladder before failing into the queue. Measured 2026-09-25 on yt-dlp
-// 2026.08.19: instagr.am/p/<code> reached [generic] and failed on the
-// network, m.instagram.com/reel/<code> reached [generic] first and delegated
-// to [Instagram] only after fetching the page. The query is kept - the app's
-// share links carry ?igsh=, which yt-dlp ignores.
+// returns the link to hand to yt-dlp. Canonical and share links both use
+// www.instagram.com; the generic extractor resolves share links. Keep the
+// path and query so Instagram receives the original share token.
 func instagramPostURL(raw string) (string, bool) {
 	if raw == "" {
 		return "", false
 	}
-	u, err := url.Parse(ensureScheme(raw))
-	if err != nil || !isInstagramHost(u.Host) {
+	scheme, _, _ := strings.Cut(raw, "://")
+	if !strings.EqualFold(scheme, "http") && !strings.EqualFold(scheme, "https") {
+		raw = "https://" + raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.User != nil || !isInstagramHost(u.Host) {
 		return "", false
 	}
-	if !igPostPathRe.MatchString(u.Path) {
+	if !igPostPathRe.MatchString(u.EscapedPath()) {
 		return "", false
 	}
 	normalized := "https://www.instagram.com" + u.EscapedPath()
@@ -150,8 +142,8 @@ func instagramDecision(msg *telego.Message) (act bool, postURL string) {
 	}
 
 	for _, m := range []string{msg.Text, msg.Caption} {
-		for _, tok := range instagramURLRe.FindAllString(m, -1) {
-			core := strings.TrimRight(tok, trailingPunct)
+		for _, match := range instagramURLRe.FindAllStringSubmatchIndex(m, -1) {
+			core := strings.TrimRight(m[match[2]:match[3]], trailingPunct)
 			if u, ok := instagramPostURL(core); ok {
 				return true, u
 			}

@@ -45,6 +45,20 @@ func TestInstagramDecision(t *testing.T) {
 		{name: "m subdomain", msg: igTestMessage("https://m.instagram.com/reel/C8bXvT1J9yQ/"), want: true},
 		{name: "legacy instagr.am host", msg: igTestMessage("https://instagr.am/p/C8bXvT1J9yQ/"), want: true},
 		{name: "scheme-less bare host", msg: igTestMessage("instagram.com/reel/C8bXvT1J9yQ/"), want: true},
+		{name: "share reel link", msg: igTestMessage("https://www.instagram.com/share/reel/_69O6RoGd"), want: true},
+		{name: "share reel link with query", msg: igTestMessage("https://www.instagram.com/share/reel/BAqWzLx1E2/?igsh=MWZq"), want: true},
+		{name: "share post link", msg: igTestMessage("https://www.instagram.com/share/p/BBFVaX2n1Y/"), want: true},
+		{name: "share tv link", msg: igTestMessage("https://www.instagram.com/share/tv/AbC_123/"), want: true},
+		{name: "share link without a kind", msg: igTestMessage("https://www.instagram.com/share/BAqWzLx1E2/"), want: false},
+		{name: "share link with an unknown kind", msg: igTestMessage("https://www.instagram.com/share/story/BAqWzLx1E2/"), want: false},
+		{name: "share token followed by another path segment", msg: igTestMessage("https://www.instagram.com/share/reel/AbC_123/details"), want: false},
+		{name: "share token followed by an invalid character", msg: igTestMessage("https://www.instagram.com/share/reel/AbC_123.extra"), want: false},
+		{name: "share URL nested in a foreign path", msg: igTestMessage("https://example.org/instagram.com/share/reel/AbC_123"), want: false},
+		{name: "share URL nested in a foreign query", msg: igTestMessage("https://example.org/?next=https://instagram.com/share/reel/AbC_123"), want: false},
+		{name: "share URL on a foreign subdomain", msg: igTestMessage("https://example.org.instagram.com/share/reel/AbC_123"), want: false},
+		{name: "share URL with a userinfo component", msg: igTestMessage("https://example.org@instagram.com/share/reel/AbC_123"), want: false},
+		{name: "share URL with uppercase scheme", msg: igTestMessage("HTTPS://WWW.INSTAGRAM.COM/share/reel/AbC_123"), want: true},
+		{name: "share URL in parentheses", msg: igTestMessage("ссылка (https://www.instagram.com/share/reel/AbC_123)"), want: true},
 		{name: "non-Instagram URL", msg: igTestMessage("https://www.tiktok.com/@user/video/123"), want: false},
 		{name: "lookalike host", msg: igTestMessage("https://instagram.com.evil.example/reel/C8bXvT1J9yQ/"), want: false},
 		{name: "profile URL without a post", msg: igTestMessage("https://www.instagram.com/someuser/"), want: false},
@@ -136,6 +150,19 @@ func TestInstagramDecision(t *testing.T) {
 				Caption:   "рилс",
 				CaptionEntities: []telego.MessageEntity{
 					{Type: "text_link", Offset: 0, Length: 4, URL: "https://instagram.com/reels/C8bXvT1J9yQ/"},
+				},
+			},
+			want: true,
+		},
+		{
+			name: "text_link entity with share URL",
+			msg: &telego.Message{
+				MessageID: 1,
+				Chat:      telego.Chat{ID: -100123, Type: telego.ChatTypeSupergroup},
+				From:      &telego.User{ID: 200},
+				Text:      "рилс",
+				Entities: []telego.MessageEntity{
+					{Type: "text_link", Offset: 0, Length: 4, URL: "https://www.instagram.com/share/reel/BAqWzLx1E2/"},
 				},
 			},
 			want: true,
@@ -676,9 +703,12 @@ func TestTryInstagramExportRetryableStaysQueued(t *testing.T) {
 
 // TestInstagramPostURLNormalisation pins the host rewrite: the yt-dlp
 // Instagram extractor matches only https://www.instagram.com/(p|tv|reels?)/,
-// so an m. or instagr.am link must reach the downloader rewritten, otherwise
-// it falls through to the generic extractor, spends the whole retry ladder
-// and lands in the queue.
+// so an m. or instagr.am canonical link must reach the downloader rewritten,
+// otherwise it falls through to the generic extractor, spends the whole
+// retry ladder and lands in the queue. A /share/<kind>/<token> link keeps
+// its path - the token is not the shortcode, and the generic extractor is
+// the intended resolver for it - but still gets the host rewrite and keeps
+// the ?igsh= query.
 func TestInstagramPostURLNormalisation(t *testing.T) {
 	tests := []struct {
 		in   string
@@ -691,6 +721,11 @@ func TestInstagramPostURLNormalisation(t *testing.T) {
 		{"https://m.instagram.com/reel/C8bXvT1J9yQ/", "https://www.instagram.com/reel/C8bXvT1J9yQ/", true},
 		{"https://instagr.am/p/C8bXvT1J9yQ/", "https://www.instagram.com/p/C8bXvT1J9yQ/", true},
 		{"https://www.instagram.com/reel/C8bXvT1J9yQ/?igsh=MWZq", "https://www.instagram.com/reel/C8bXvT1J9yQ/?igsh=MWZq", true},
+		{"https://www.instagram.com/share/reel/_69O6RoGd", "https://www.instagram.com/share/reel/_69O6RoGd", true},
+		{"https://www.instagram.com/share/reel/BAqWzLx1E2/?igsh=MWZq", "https://www.instagram.com/share/reel/BAqWzLx1E2/?igsh=MWZq", true},
+		{"https://m.instagram.com/share/p/BBFVaX2n1Y/", "https://www.instagram.com/share/p/BBFVaX2n1Y/", true},
+		{"instagr.am/share/tv/AbC_123/", "https://www.instagram.com/share/tv/AbC_123/", true},
+		{"https://www.instagram.com/share/BAqWzLx1E2/", "", false},
 		{"https://www.instagram.com/stories/someuser/123/", "", false},
 		{"https://instagram.com.evil.example/reel/C8bXvT1J9yQ/", "", false},
 		{"", "", false},
@@ -759,7 +794,8 @@ func TestDispatchInstagramSlotBusyQueues(t *testing.T) {
 	q := newSigQueue()
 	a := &App{sender: &recordMessageSender{}, log: testLogger(), deferredQ: q}
 
-	a.dispatchInstagram(igTestMessage("https://www.instagram.com/reel/C8bXvT1J9yQ/"))
+	const wantURL = "https://www.instagram.com/share/reel/BAqWzLx1E2/?igsh=MWZq"
+	a.dispatchInstagram(igTestMessage(wantURL))
 
 	select {
 	case <-q.ch:
@@ -769,6 +805,13 @@ func TestDispatchInstagramSlotBusyQueues(t *testing.T) {
 	jobs := q.queued()
 	if len(jobs) != 1 || jobs[0].Type != storage.DeferredInstagram {
 		t.Fatalf("queued = %+v, want one instagram job", jobs)
+	}
+	var p storage.RepostPayload
+	if err := json.Unmarshal(jobs[0].Payload, &p); err != nil {
+		t.Fatalf("payload: %v", err)
+	}
+	if p.URL != wantURL {
+		t.Errorf("queued URL = %q, want the unmodified share URL %q", p.URL, wantURL)
 	}
 }
 
