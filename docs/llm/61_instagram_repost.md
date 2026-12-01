@@ -36,31 +36,24 @@ another pipeline.
 `msg.Caption`+`msg.CaptionEntities`. A `text_link` entity carries its URL in
 `entity.URL`; for a plain `url` entity the field is empty (Bot API
 populates it for `text_link` only), so bare links are found by
-`instagramURLRe` in the text, with sentence punctuation trimmed by
-`trailingPunct`.
+`instagramURLRe` at a text delimiter, with sentence punctuation trimmed by
+`trailingPunct`. An Instagram address inside another URL is not a match.
 
 Host ∈ {instagram.com, instagr.am} after lower-casing, dropping the port
 and stripping a `www.` or `m.` prefix (`hostAllowed`, shared with the
-TikTok detector). The path must match
-`^/(share/)?(reel|reels|tv|p)/<token>`, so profile, `/stories/...` and
-`/explore/...` links are ignored. The `?igsh=` share parameter is kept -
-yt-dlp ignores it. The link handed to the downloader is rewritten to
-`https://www.instagram.com<path>`, because the Instagram extractor's
-`_VALID_URL` matches only that host: an `m.` or `instagr.am` link reaches
-the generic extractor instead, spends the whole retry ladder and lands in
-the queue (measured 2026-09-25 on yt-dlp 2026.08.19).
+TikTok detector). The URL must not contain user information. The path must
+be `/(share/)?(reel|reels|tv|p)/<token>` with an optional trailing slash.
+The host is rewritten to `www.instagram.com` over HTTPS; the path and
+query (including `igsh`) are passed through to yt-dlp.
 
 The in-app **Share** button emits an opaque `/share/<kind>/<token>` link;
 the token is not the shortcode. The Instagram extractor deliberately
 rejects `/share/` URLs (negative lookahead in `_VALID_URL`, added upstream
 in yt-dlp#11677), so the generic extractor fetches the link, follows its
 redirect to `/reel/<shortcode>/`, and re-dispatches to the Instagram
-extractor. The bot therefore accepts the share path, passes the path
-through untouched, and normalises only the host; `--proxy` and
-`--cookies` apply to the redirect request because yt-dlp applies them to
-every request. Upstream evidence: yt-dlp#11630 -
-`instagram.com/share/reel/_69O6RoGd` redirects to
-`instagram.com/reel/DB0YWyzPdcX/`.
+extractor. The same yt-dlp invocation handles both requests, using the
+configured proxy and cookie jar if provided. See
+[yt-dlp#11630](https://github.com/yt-dlp/yt-dlp/issues/11630) for an example.
 
 Exclusions (shared `repostableSender`): bots, anonymous admins,
 `sender_chat` (linked channel), messages without a sender - plus
@@ -187,29 +180,17 @@ this pipeline with the yt-dlp binary swapped per run:
 | 2026.07.04 (the pin at measurement time) | 2396150-byte mp4; reposted, original deleted, queue empty |
 | 2026.08.19 (the measurement build) | 2396150-byte mp4, same outcome |
 
-The pin has since moved to 2026.10.26 (commit b27b653, the TikTok
-regression fix). That release keeps the same Instagram extractor; the
-share-link route below depends only on its `_VALID_URL` negative lookahead
-and the generic extractor's redirect re-dispatch, both present in the
-pinned source. No live Instagram post has been re-measured from this egress
-since the bump.
+On 2026-12-01, the Dockerfile-pinned yt-dlp 2026.10.26 followed a live
+`/share/reel/_69O6RoGd` redirect to `/reel/DB0YWyzPdcX/` and selected
+the Instagram extractor. Instagram returned an empty media response
+without cookies. This verifies the redirect, not video delivery.
 
-Share-link handling was added 2026-12-01 without a live Instagram check
-from this egress (Instagram TCP is reset here). The contract rests on the
-upstream redirect documented in yt-dlp#11630 and on the generic-extractor
-re-dispatch path; run one live `/share/reel/<token>` repost where Instagram
-is reachable before relying on it.
+The 2026-09-25 production container ran yt-dlp 2026.07.04 and downloaded
+the same 2396150-byte file anonymously. Neither `INSTAGRAM_PROXY` nor
+`INSTAGRAM_COOKIES` was set for that deployment.
 
-The production container was measured after the 2026-09-25 deploy: it runs
-yt-dlp 2026.07.04, the new code is in the running binary, and it downloaded
-the same 2396150-byte file anonymously (`docker exec bidlobot yt-dlp ...`).
-Neither `INSTAGRAM_PROXY` nor `INSTAGRAM_COOKIES` is set for this
-deployment; both stay available for an egress that needs them. The one step
-not measured outside a chat is the Telegram upload itself.
-
-The pin sits on the last release before the TikTok extractor regression of
-2026-08-10 (yt-dlp issue #17403), so the yt-dlp TikTok fallback keeps
-working ([56_tiktok_repost.md](56_tiktok_repost.md),
+The current image pin, 2026.10.26, also addresses the TikTok extractor
+regression (see [56_tiktok_repost.md](56_tiktok_repost.md) and
 [70_deployment.md](70_deployment.md)).
 
 ## Privacy
