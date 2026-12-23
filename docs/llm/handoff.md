@@ -7,7 +7,8 @@
   with `👤 Name писал(а):` using a bold entity; existing entities shift
   past the header. Regression source: `622430e` (copy rework).
 - TikTok comment quotes accept media-bearing messages again (regression
-  source: `863fe3a`); the attached-media original is kept, not deleted.
+  source: `863fe3a`); media originals are kept, and embedded-video
+  originals are not re-downloaded or reposted.
 - Verified: `go build ./...`, `go vet ./...`, `go test ./internal/bot`,
   `gofmt -l` on changed files, `docs/llm/validate.sh` (0 errors),
   `guard.py` clean on 5 changed Go files.

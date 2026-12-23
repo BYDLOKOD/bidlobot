@@ -47,10 +47,12 @@ re-downloaded and replaced (measured 2026-10-16: a channel rip with a
 hidden `text_link` under the caption emoji was deleted and re-uploaded).
 The video gate (`tiktokDecision`) applies those media exclusions. The
 comment-quote gate (`tiktokCommentDecision`) still accepts a comment
-permalink when the message carries media; `processTikTokComment` then
-keeps that attached-media original, because the quote carries the
-comment, not the media. Photos stay eligible for the video path - a
-photo beside a permalink asks for the linked video.
+permalink when the message carries media. `processTikTokComment` then
+keeps the original if it carries any media (photos, audio, voice and
+stickers included), skips the video pre-post when the original itself
+already embeds the clip, and quotes standalone or replies to an existing
+repost. Photos stay eligible for the video path - a photo beside a
+permalink asks for the linked video.
 
 ## Video pipeline
 

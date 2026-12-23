@@ -406,21 +406,67 @@ func TestProcessTikTokCommentTextOnly(t *testing.T) {
 }
 
 func TestProcessTikTokCommentKeepsAttachedMediaOriginal(t *testing.T) {
+	origDownload := downloadTikTokVideo
+	downloadTikTokVideo = func(context.Context, string, string) (string, error) {
+		t.Error("attached-media original must not trigger a video download")
+		return "", errors.New("unexpected download")
+	}
+	t.Cleanup(func() { downloadTikTokVideo = origDownload })
+
 	_, srv := withTikwmStub(t, map[string]string{
 		"0": tikwmPage([]tikwmComment{ttComment("42", "commenter", "hi")}, 1, false),
 	}, nil)
 	snd := newRecCommentSender()
 	msg := ttCommentMsg()
 	msg.Video = &telego.Video{}
+	videos := &recVideoIndex{} // index miss would duplicate the embedded clip
 
-	processTikTokComment(context.Background(), snd, discardLogger(), srv.Client(), nil, nil, msg,
+	processTikTokComment(context.Background(), snd, discardLogger(), srv.Client(), nil, videos, msg,
 		"https://www.tiktok.com/@u/video/777", "42")
 
 	if len(snd.Messages) != 1 {
 		t.Fatalf("messages = %+v, want the quote", snd.Messages)
 	}
+	if len(snd.Videos) != 0 {
+		t.Fatalf("media original must not be reposted again, videos = %+v", snd.Videos)
+	}
 	if len(snd.Deletes) != 0 {
 		t.Fatalf("original with attached media must be kept, deletes = %+v", snd.Deletes)
+	}
+	if recs := videos.recorded(); len(recs) != 0 {
+		t.Fatalf("media original must not be recorded again, records = %v", recs)
+	}
+}
+
+func TestProcessTikTokCommentKeepsOtherMediaOriginals(t *testing.T) {
+	cases := []struct {
+		name string
+		set  func(*telego.Message)
+	}{
+		{"photo", func(m *telego.Message) { m.Photo = []telego.PhotoSize{{FileID: "p", Width: 1, Height: 1}} }},
+		{"audio", func(m *telego.Message) { m.Audio = &telego.Audio{} }},
+		{"voice", func(m *telego.Message) { m.Voice = &telego.Voice{} }},
+		{"sticker", func(m *telego.Message) { m.Sticker = &telego.Sticker{} }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, srv := withTikwmStub(t, map[string]string{
+				"0": tikwmPage([]tikwmComment{ttComment("42", "commenter", "hi")}, 1, false),
+			}, nil)
+			snd := newRecCommentSender()
+			msg := ttCommentMsg()
+			tc.set(msg)
+
+			processTikTokComment(context.Background(), snd, discardLogger(), srv.Client(), nil, nil, msg,
+				"https://www.tiktok.com/@u/video/777", "42")
+
+			if len(snd.Messages) != 1 {
+				t.Fatalf("messages = %+v, want the quote", snd.Messages)
+			}
+			if len(snd.Deletes) != 0 {
+				t.Fatalf("original with %s must be kept, deletes = %+v", tc.name, snd.Deletes)
+			}
+		})
 	}
 }
 

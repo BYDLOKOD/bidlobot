@@ -198,6 +198,18 @@ func tiktokCommentDecision(msg *telego.Message) (act bool, videoURL, commentID s
 	return false, "", ""
 }
 
+// hasAnyMedia reports whether the message carries any attachment the
+// comment quote does not reproduce. hasAttachedMedia covers the video-
+// replayer set; photos, audio, voice and stickers must also protect the
+// original from deletion by the quote pipeline.
+func hasAnyMedia(msg *telego.Message) bool {
+	if msg == nil {
+		return false
+	}
+	return hasAttachedMedia(msg) || len(msg.Photo) > 0 ||
+		msg.Audio != nil || msg.Voice != nil || msg.Sticker != nil
+}
+
 // tiktokCommentIDFromURL extracts the comment reference from one TikTok
 // URL. Both param spellings are accepted: comment_id (web timestamp
 // permalink) and share_comment_id (app share button). Returns the
@@ -805,9 +817,11 @@ func processTikTokComment(
 		} else if ok {
 			// The bot already reposted this video: reply to it.
 			replyTo = id
-		} else {
-			// The video is not in the chat: post it first, then reply
-			// the comment to the fresh post.
+		} else if !hasAttachedMedia(msg) {
+			// The video is not in the chat and the original does not
+			// carry it: post it first, then reply the comment to the
+			// fresh post. A media-bearing original is kept instead of
+			// being duplicated.
 			replyTo = postTikTokVideo(ctx, snd, log, workDir, chatID, videoURL, msg.From, owners, videos)
 		}
 	}
@@ -841,8 +855,8 @@ func processTikTokComment(
 		}
 	}
 
-	if hasAttachedMedia(msg) {
-		log.Info("tiktok comment: quote sent; attached-media original kept",
+	if hasAnyMedia(msg) {
+		log.Info("tiktok comment: quote sent; media original kept",
 			"chat_id", chatID, "message_id", msgID, "comment_id", commentID)
 	} else if delErr := snd.DeleteMessage(ctx, &telego.DeleteMessageParams{
 		ChatID:    telego.ChatID{ID: chatID},
