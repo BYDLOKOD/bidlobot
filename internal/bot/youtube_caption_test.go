@@ -226,9 +226,13 @@ func TestHandleSanitizeLongCaptionMediaPlusPart(t *testing.T) {
 		t.Fatalf("expected 1 caption part, got %d", len(snd.messages))
 	}
 	part := snd.messages[0]
-	want := strings.Repeat("а", 1100) + " https://youtu.be/ID"
+	want := "👤 alice писал(а):\n" + strings.Repeat("а", 1100) + " https://youtu.be/ID"
 	if part.Text != want {
-		t.Errorf("caption part = %q..., want the cleaned caption", part.Text[:60])
+		t.Errorf("caption part = %q..., want the attributed cleaned caption", part.Text[:60])
+	}
+	if len(part.Entities) != 1 || part.Entities[0].Type != "bold" ||
+		part.Entities[0].Offset != 3 || part.Entities[0].Length != 5 {
+		t.Errorf("caption attribution entity = %+v, want bold over alice", part.Entities)
 	}
 	if part.ReplyParameters == nil || part.ReplyParameters.MessageID != 3000 {
 		t.Errorf("caption part must reply to the copied media (3000): %+v", part.ReplyParameters)
@@ -276,8 +280,12 @@ func TestHandleSanitizeMediaShortCaptionSingleCopy(t *testing.T) {
 			len(snd.singles), len(snd.messages), len(snd.copies))
 	}
 	cp := snd.singles[0]
-	if cp.Caption != "see https://youtu.be/ID" {
-		t.Errorf("copy caption = %q", cp.Caption)
+	if want := "👤 alice писал(а):\nsee https://youtu.be/ID"; cp.Caption != want {
+		t.Errorf("copy caption = %q, want %q", cp.Caption, want)
+	}
+	if len(cp.CaptionEntities) != 1 || cp.CaptionEntities[0].Type != "bold" ||
+		cp.CaptionEntities[0].Offset != 3 || cp.CaptionEntities[0].Length != 5 {
+		t.Errorf("caption attribution entity = %+v, want bold over alice", cp.CaptionEntities)
 	}
 	if cp.MessageID != msg.GetMessageID() {
 		t.Errorf("copy must target the original message, got %d", cp.MessageID)

@@ -39,6 +39,14 @@ var urlScanRe = regexp.MustCompile(`(?i)\b((?:https?://|www\.|m\.)?(?:[a-z0-9-]+
 // Trailing sentence punctuation stripped from scanned tokens.
 const trailingPunct = ".,!?;:"
 
+// YouTube copy attribution: the sender's display name is bold via an
+// entity (the copy is sent with entities, never ParseMode HTML), so the
+// name needs no HTML escaping. The wording matches msgRepostHeader.
+const (
+	youtubeAttributionPrefix = "\U0001F464 "
+	youtubeAttributionSuffix = " \u043F\u0438\u0441\u0430\u043B(\u0430):\n"
+)
+
 // isYouTubeHost normalizes the host and checks the exact allowlist.
 func isYouTubeHost(host string) bool {
 	host = strings.ToLower(host)
@@ -121,11 +129,63 @@ func sanitizeDecision(msg *telego.Message) (bool, *sanitizedPost) {
 	if !textChanged && !capChanged {
 		return false, nil
 	}
-	return true, &sanitizedPost{
+	plan := &sanitizedPost{
 		text:         newText,
 		textEntities: newEntities,
 		caption:      newCaption,
 		capEntities:  newCapEntities,
+	}
+	attributeYouTubePost(msg, plan)
+	return true, plan
+}
+
+// youtubeSenderName mirrors shared.UserDisplay without HTML escaping:
+// attribution is sent with entities, not ParseMode HTML. Username wins
+// over FirstName and no '@' is added (no third-party ping).
+func youtubeSenderName(u *telego.User) string {
+	if u == nil {
+		return ""
+	}
+	if u.Username != "" {
+		return u.Username
+	}
+	return u.FirstName
+}
+
+// attributeYouTubePost prepends the sender attribution line to the
+// cleaned text/caption and shifts existing entities past it. The name
+// is a bold entity; every other byte comes from the sanitizer.
+func attributeYouTubePost(msg *telego.Message, plan *sanitizedPost) {
+	if msg == nil || msg.From == nil || plan == nil {
+		return
+	}
+	name := youtubeSenderName(msg.From)
+	if name == "" {
+		return
+	}
+	prefix := youtubeAttributionPrefix + name + youtubeAttributionSuffix
+	nameOffset := utf16Length(youtubeAttributionPrefix)
+	nameLength := utf16Length(name)
+	shift := utf16Length(prefix)
+	prepend := func(text string, entities []telego.MessageEntity) (string, []telego.MessageEntity) {
+		out := make([]telego.MessageEntity, 0, len(entities)+1)
+		out = append(out, telego.MessageEntity{
+			Type:   "bold",
+			Offset: nameOffset,
+			Length: nameLength,
+		})
+		for i := range entities {
+			e := entities[i]
+			e.Offset += shift
+			out = append(out, e)
+		}
+		return prefix + text, out
+	}
+	if plan.text != "" {
+		plan.text, plan.textEntities = prepend(plan.text, plan.textEntities)
+	}
+	if plan.caption != "" {
+		plan.caption, plan.capEntities = prepend(plan.caption, plan.capEntities)
 	}
 }
 

@@ -15,8 +15,10 @@ package bot
 //
 // When a supergroup message carries such a link, the bot fetches the
 // comment (text, attached images, like count) and posts a quote credited
-// to the person who shared the link, then deletes the original message
-// (repost-first contract, same as the video replayer):
+// to the person who shared the link. It then deletes the original message
+// (repost-first contract, same as the video replayer) unless the original
+// still carries attached media, which the quote does not reproduce; such a
+// media-bearing original is kept.
 //
 //	👤 <b>sender</b> поделился(ась) комментарием к <a href="...">видео</a>:
 //	текст комментария
@@ -153,20 +155,21 @@ func tikwmPace() {
 
 // --- Decision gate (unit-testable) ---------------------------------------
 
-// tiktokCommentDecision is the pure gate: applies the same exclusions as
-// tiktokDecision and returns the first TikTok video permalink that
-// carries a comment reference. Canonical links from the web carry
-// comment_id; app share links carry share_comment_id. Short links
-// (vm./vt.) hide both behind a redirect - the middleware resolves them
-// before dispatching, this gate only sees raw text. act=false when the
-// message must fall through to the video replayer (or pass untouched).
+// tiktokCommentDecision is the pure gate: applies the sender exclusions
+// and returns the first TikTok video permalink that carries a comment
+// reference. Canonical links from the web carry comment_id; app share
+// links carry share_comment_id. Short links (vm./vt.) hide both behind a
+// redirect - the middleware resolves them before dispatching, this gate
+// only sees raw text. Unlike tiktokDecision, a media-bearing message is
+// still eligible: a comment link in a media caption is quoted, and the
+// pipeline keeps that original instead of deleting it. act=false when
+// the message must fall through to the video replayer or pass untouched.
 func tiktokCommentDecision(msg *telego.Message) (act bool, videoURL, commentID string) {
 	if msg == nil {
 		return false, "", ""
 	}
 	if msg.From == nil || msg.From.IsBot ||
-		shared.IsAnonymousAdmin(msg.From.ID) || msg.SenderChat != nil ||
-		hasAttachedMedia(msg) {
+		shared.IsAnonymousAdmin(msg.From.ID) || msg.SenderChat != nil {
 		return false, "", ""
 	}
 
@@ -838,7 +841,10 @@ func processTikTokComment(
 		}
 	}
 
-	if delErr := snd.DeleteMessage(ctx, &telego.DeleteMessageParams{
+	if hasAttachedMedia(msg) {
+		log.Info("tiktok comment: quote sent; attached-media original kept",
+			"chat_id", chatID, "message_id", msgID, "comment_id", commentID)
+	} else if delErr := snd.DeleteMessage(ctx, &telego.DeleteMessageParams{
 		ChatID:    telego.ChatID{ID: chatID},
 		MessageID: msgID,
 	}); delErr != nil {

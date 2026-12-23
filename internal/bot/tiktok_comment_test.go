@@ -86,7 +86,8 @@ func TestTikTokCommentDecision(t *testing.T) {
 				Video:     &telego.Video{},
 				Caption:   "https://www.tiktok.com/@user/video/123456789?comment_id=9876543210",
 			},
-			want: false,
+			want:      true,
+			commentID: "9876543210",
 		},
 		{
 			name: "nil message",
@@ -401,6 +402,25 @@ func TestProcessTikTokCommentTextOnly(t *testing.T) {
 	}
 	if len(snd.Deletes) != 1 || snd.Deletes[0].MessageID != 42 {
 		t.Fatalf("deletes = %+v", snd.Deletes)
+	}
+}
+
+func TestProcessTikTokCommentKeepsAttachedMediaOriginal(t *testing.T) {
+	_, srv := withTikwmStub(t, map[string]string{
+		"0": tikwmPage([]tikwmComment{ttComment("42", "commenter", "hi")}, 1, false),
+	}, nil)
+	snd := newRecCommentSender()
+	msg := ttCommentMsg()
+	msg.Video = &telego.Video{}
+
+	processTikTokComment(context.Background(), snd, discardLogger(), srv.Client(), nil, nil, msg,
+		"https://www.tiktok.com/@u/video/777", "42")
+
+	if len(snd.Messages) != 1 {
+		t.Fatalf("messages = %+v, want the quote", snd.Messages)
+	}
+	if len(snd.Deletes) != 0 {
+		t.Fatalf("original with attached media must be kept, deletes = %+v", snd.Deletes)
 	}
 }
 

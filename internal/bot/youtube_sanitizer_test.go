@@ -378,8 +378,12 @@ func TestHandleSanitizeTextDeletesAndReposts(t *testing.T) {
 		t.Fatalf("expected 1 cleaned copy, got %d", len(snd.Messages))
 	}
 	m := snd.Messages[0]
-	if m.Text != "look https://youtu.be/ID" {
-		t.Errorf("copy text = %q, want exact cleaned body", m.Text)
+	if want := "👤 alice писал(а):\nlook https://youtu.be/ID"; m.Text != want {
+		t.Errorf("copy text = %q, want %q", m.Text, want)
+	}
+	if len(m.Entities) != 1 || m.Entities[0].Type != "bold" ||
+		m.Entities[0].Offset != 3 || m.Entities[0].Length != 5 {
+		t.Errorf("attribution entity = %+v, want bold over alice", m.Entities)
 	}
 	// The copy is a standalone message, not a reply.
 	if m.ReplyParameters != nil {
@@ -408,14 +412,15 @@ func TestHandleSanitizeDeleteFailsCopyStandsOriginalKept(t *testing.T) {
 		t.Fatalf("expected a delete attempt after the copy, got %d", len(snd.Deletes))
 	}
 	m := snd.Messages[0]
-	if m.Text != "look https://youtu.be/ID" {
-		t.Errorf("copy text = %q, want exact cleaned body", m.Text)
+	if want := "👤 alice писал(а):\nlook https://youtu.be/ID"; m.Text != want {
+		t.Errorf("copy text = %q, want %q", m.Text, want)
 	}
 }
 
 func TestHandleSanitizeTextLinkEntityFaithfulCopy(t *testing.T) {
 	snd := &recYTSender{}
 	msg := ytTestMessage("click here")
+	msg.From.Username = ""
 	msg.Entities = []telego.MessageEntity{
 		{Type: "text_link", Offset: 6, Length: 4, URL: "https://youtu.be/ID?si=trk"},
 	}
@@ -433,11 +438,18 @@ func TestHandleSanitizeTextLinkEntityFaithfulCopy(t *testing.T) {
 		t.Fatalf("expected one faithful copy, got %d messages", len(snd.Messages))
 	}
 	m := snd.Messages[0]
-	if m.Text != "click here" {
-		t.Errorf("anchor text must be preserved, got %q", m.Text)
+	if want := "👤 Alice писал(а):\nclick here"; m.Text != want {
+		t.Errorf("copy text = %q, want %q", m.Text, want)
 	}
-	if len(m.Entities) != 1 || m.Entities[0].URL != "https://youtu.be/ID" {
-		t.Errorf("copy entity = %+v, want cleaned URL https://youtu.be/ID", m.Entities)
+	if len(m.Entities) != 2 {
+		t.Fatalf("copy entities = %+v, want bold attribution + text_link", m.Entities)
+	}
+	link := m.Entities[1]
+	if m.Entities[0].Type != "bold" || m.Entities[0].Offset != 3 || m.Entities[0].Length != 5 {
+		t.Errorf("attribution entity = %+v, want bold over Alice", m.Entities[0])
+	}
+	if link.Type != "text_link" || link.URL != "https://youtu.be/ID" || coveredText(m.Text, link) != "here" {
+		t.Errorf("copy link entity = %+v, want the cleaned URL over the anchor", link)
 	}
 	if m.ReplyParameters != nil {
 		t.Errorf("faithful copy must not be a reply")

@@ -7,7 +7,7 @@ touches:
   - internal/bot/youtube_caption.go
   - internal/bot/routes.go
 written: 2026-05-15
-updated: 2026-10-17
+updated: 2026-12-23
 ---
 
 # YouTube share-tracking sanitizer (`si`, `is`)
@@ -61,7 +61,10 @@ UTF-8 fail closed: the message passes through untouched.
    quotes without a local reply, external reply / reply-to-story /
    checklist / poll-option reply contexts, text over 4096 UTF-16
    units, and content kinds other than text or copyable media.
-2. Post the copy FIRST, via the rate-limited sender:
+2. Post the copy FIRST, via the rate-limited sender. The copy starts with
+   the attribution line `👤 Name писал(а):` (the name in a bold entity)
+   from `msg.From`; username wins over first name, with no `@`, no
+   `tg://user?id=`, no mention. Existing entities shift past the header.
    - text message -> `SendMessage` with the corrected text + entities,
      thread, protection, reply/quote context and the (cleaned) link
      preview options;
@@ -92,11 +95,12 @@ passed through as a whole group.
 
 ## Known gaps / decisions
 
-- No attribution header. The v1 header ("X писал(а):") named the
-  forwarder rather than the author and forced HTML-escaped reposts
-  that dropped all entities; it was removed with the copy rework. The
-  copy is a bot message - for manually forwarded channel posts the
-  forward header is not reproduced.
+- Attribution: the copy names `msg.From` with the `👤 Name писал(а):`
+  header, the name in a bold entity (username else first name, never an
+  `@` or user link). The header is an entity-preserving prefix; the v1
+  HTML header was removed with the copy rework and restored as entities.
+  For manually forwarded channel posts the forward-origin header is still
+  not reproduced.
 - Albums: v1 split the caption item out of the album; now the whole
   album is kept untouched (sanitizing one item cannot be done without
   either splitting the group or reposting it as a new album).

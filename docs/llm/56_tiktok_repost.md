@@ -12,7 +12,7 @@ touches:
   - internal/storage/deferred_repo.go
   - Dockerfile
 written: 2026-08-16
-updated: 2026-10-17
+updated: 2026-12-23
 
 # TikTok repost (video and photo slideshows)
 
@@ -45,9 +45,12 @@ natively (`Video`/`Animation`/`VideoNote`/`Document`, shared
 credits the source with a caption link is passed through untouched, not
 re-downloaded and replaced (measured 2026-10-16: a channel rip with a
 hidden `text_link` under the caption emoji was deleted and re-uploaded).
-The comment-quote gate (`tiktokCommentDecision`) applies the same
-exclusion. Photos stay eligible - a photo beside a permalink asks for
-the linked video.
+The video gate (`tiktokDecision`) applies those media exclusions. The
+comment-quote gate (`tiktokCommentDecision`) still accepts a comment
+permalink when the message carries media; `processTikTokComment` then
+keeps that attached-media original, because the quote carries the
+comment, not the media. Photos stay eligible for the video path - a
+photo beside a permalink asks for the linked video.
 
 ## Video pipeline
 

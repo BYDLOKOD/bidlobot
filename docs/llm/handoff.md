@@ -1,5 +1,18 @@
 # Handoff
 
+## Repost attribution fixes (2026-12-23)
+
+- Upstream `master` pulled to `b04b2ca` (Instagram short-share links).
+- YouTube `si=`/`is=` copy restored sender attribution: the copy starts
+  with `👤 Name писал(а):` using a bold entity; existing entities shift
+  past the header. Regression source: `622430e` (copy rework).
+- TikTok comment quotes accept media-bearing messages again (regression
+  source: `863fe3a`); the attached-media original is kept, not deleted.
+- Verified: `go build ./...`, `go vet ./...`, `go test ./internal/bot`,
+  `gofmt -l` on changed files, `docs/llm/validate.sh` (0 errors),
+  `guard.py` clean on 5 changed Go files.
+- Not deployed; pushing to `master` is the deploy gate.
+
 ## Native inline member menus
 
 - [#9](https://github.com/BYDLOKOD/bidlobot/issues/9): `@botname inactive`
