@@ -8,5 +8,5 @@ resources:
 images:
   # CI (publish.yml update-manifest) rewrites newTag+digest; the digest pins what runs.
   - name: ghcr.io/bydlokod/bidlobot
-    newTag: master-b04b2ca
-    digest: sha256:eff026650b26a8343080238c33f5b9dbf678c130876bc507f36b27804ec30e56
+    newTag: master-10b7581
+    digest: sha256:cf7665674ab6bfc0ad46145a769a9199e3e9cb2bf1f7e6c50f42d85e9911b5a9
