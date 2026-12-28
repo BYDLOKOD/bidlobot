@@ -79,8 +79,10 @@ func (h *DiceHandler) HandleDice(_ *th.Context, msg telego.Message) error {
 
 	value := rolled.Dice.Value
 	absChatID := storage.AbsChatID(msg.Chat.ID)
-	ts := time.Unix(int64(rolled.Date), 0).UTC()
-	if ts.IsZero() {
+	var ts time.Time
+	if rolled.Date > 0 {
+		ts = time.Unix(int64(rolled.Date), 0).UTC()
+	} else {
 		ts = time.Now().UTC()
 	}
 

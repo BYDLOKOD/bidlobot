@@ -112,20 +112,21 @@ func TestEvaluateMyChatMemberAdmission_OwnerAdd_Admits(t *testing.T) {
 	}
 }
 
-func TestEvaluateMyChatMemberAdmission_NonSupergroup_Ignores(t *testing.T) {
+func TestEvaluateMyChatMemberAdmission_NonSupergroup_GroupAndChannelReject(t *testing.T) {
 	botUser := telego.User{ID: 999, IsBot: true}
 	nonOwner := telego.User{ID: 12345, IsBot: false}
 	ownerID := int64(777)
 
-	chatTypes := []string{
-		telego.ChatTypeGroup,
-		telego.ChatTypePrivate,
-		telego.ChatTypeChannel,
-		telego.ChatTypeSender,
+	for _, chatType := range []string{telego.ChatTypeGroup, telego.ChatTypeChannel} {
+		t.Run("reject_"+chatType, func(t *testing.T) {
+			cmu := makeCMUInChat(botUser, nonOwner, "left", "administrator", chatType)
+			if got := EvaluateMyChatMemberAdmission(cmu, ownerID); got != AdmissionReject {
+				t.Fatalf("EvaluateMyChatMemberAdmission(%s) = %v, want AdmissionReject", chatType, got)
+			}
+		})
 	}
-
-	for _, chatType := range chatTypes {
-		t.Run(chatType, func(t *testing.T) {
+	for _, chatType := range []string{telego.ChatTypePrivate, telego.ChatTypeSender} {
+		t.Run("ignore_"+chatType, func(t *testing.T) {
 			cmu := makeCMUInChat(botUser, nonOwner, "left", "administrator", chatType)
 			if got := EvaluateMyChatMemberAdmission(cmu, ownerID); got != AdmissionIgnore {
 				t.Fatalf("EvaluateMyChatMemberAdmission(%s) = %v, want AdmissionIgnore", chatType, got)
@@ -209,15 +210,17 @@ func TestEvaluateMyChatMemberAdmission_OwnerIDZero_Rejects(t *testing.T) {
 	}
 }
 
-func TestEvaluateMyChatMemberAdmission_NonSupergroupOwnerAdd_Ignores(t *testing.T) {
-	// Even when the actor IS the owner, a non-supergroup chat is ignored.
+func TestEvaluateMyChatMemberAdmission_BasicGroupOwnerAdd_Admits(t *testing.T) {
+	// Owner adding bot to a basic group is admitted (so the handler can
+	// inform the owner that supergroup upgrade is needed), while non-owner
+	// adds to basic groups are rejected immediately.
 	botUser := telego.User{ID: 999, IsBot: true}
 	ownerUser := telego.User{ID: 777, IsBot: false}
 	ownerID := int64(777)
 
 	cmu := makeCMUInChat(botUser, ownerUser, "left", "member", telego.ChatTypeGroup)
-	if got := EvaluateMyChatMemberAdmission(cmu, ownerID); got != AdmissionIgnore {
-		t.Fatalf("EvaluateMyChatMemberAdmission() = %v, want AdmissionIgnore", got)
+	if got := EvaluateMyChatMemberAdmission(cmu, ownerID); got != AdmissionAdmit {
+		t.Fatalf("EvaluateMyChatMemberAdmission() = %v, want AdmissionAdmit", got)
 	}
 }
 

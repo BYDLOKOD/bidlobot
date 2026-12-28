@@ -87,10 +87,17 @@ func (c *cooldown) sweepLocked(now time.Time) {
 // reply - the whole point is to reduce chat noise, not add to it).
 func (a *App) gateMsg(key string, every time.Duration, h func(*th.Context, telego.Message) error) func(*th.Context, telego.Message) error {
 	return func(ctx *th.Context, msg telego.Message) error {
-		if msg.From == nil {
-			return h(ctx, msg)
+		actorID := int64(0)
+		gateKey := key
+		if msg.From != nil {
+			actorID = msg.From.ID
+		} else {
+			// Anonymous/channel messages still get rate-limited per chat so
+			// nil From cannot bypass command cooldowns.
+			actorID = msg.Chat.ID
+			gateKey = key + ":chat"
 		}
-		allowed, notify := a.cooldown.gate(msg.From.ID, key, every)
+		allowed, notify := a.cooldown.gate(actorID, gateKey, every)
 		if allowed {
 			return h(ctx, msg)
 		}

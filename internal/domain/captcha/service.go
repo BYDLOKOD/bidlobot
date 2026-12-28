@@ -336,6 +336,12 @@ func (s *Service) sendWelcome(ctx context.Context, c Challenge) {
 	}
 }
 
+// AnswerExpired answers a malformed or stale captcha callback so the
+// Telegram client button spinner never hangs.
+func (s *Service) AnswerExpired(ctx context.Context, queryID string) {
+	s.answer(ctx, queryID, text.MsgCaptchaExpired)
+}
+
 // answer clears the button spinner, optionally showing a short toast.
 func (s *Service) answer(ctx context.Context, queryID, msg string) {
 	if queryID == "" {

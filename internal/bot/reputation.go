@@ -93,7 +93,7 @@ func (h *ReputationHandler) HandleRepTop(_ *th.Context, msg telego.Message) erro
 
 	const memberColumn = "Участник"
 	width := utf8.RuneCountInString(memberColumn)
-	var names [limit]string
+	names := make([]string, len(entries))
 	for i, entry := range entries {
 		names[i] = h.leaderboardName(msg.Chat.ID, entry.UserID)
 		width = max(width, utf8.RuneCountInString(names[i]))
@@ -157,7 +157,14 @@ func (h *ReputationHandler) target(msg telego.Message) (*membership.Member, erro
 		}
 		arg = strings.TrimPrefix(arg, "@")
 		if arg != "" {
-			return h.members.GetMemberByUsername(context.Background(), storage.AbsChatID(msg.Chat.ID), arg)
+			m, err := h.members.GetMemberByUsername(context.Background(), storage.AbsChatID(msg.Chat.ID), arg)
+			if err != nil {
+				return nil, err
+			}
+			if m == nil || m.IsBot {
+				return nil, errReputationTarget
+			}
+			return m, nil
 		}
 	}
 	if msg.ReplyToMessage != nil && msg.ReplyToMessage.From != nil && !msg.ReplyToMessage.From.IsBot {
@@ -205,18 +212,19 @@ func (h *ReputationHandler) isStillMember(chatID, userID int64) bool {
 		h.log.Warn("reputation live membership check failed", "error", err, "chat_id", chatID, "user_id", userID)
 		return false
 	}
-	return cm.MemberIsMember()
+	return cm.MemberIsMember() && !cm.MemberUser().IsBot
 }
 
 // actorDisplay renders the actor's inert display name with the same
 // rules as memberDisplay: handle without '@', escaped for HTML, with
 // numeric-ID fallback when neither username nor first name is known.
+// shared.UserDisplay already returns HTML-escaped, @-defused text.
 func (h *ReputationHandler) actorDisplay(from *telego.User) string {
 	display := shared.UserDisplay(from.Username, from.FirstName)
 	if display == "" {
 		return fmt.Sprintf("%d", from.ID)
 	}
-	return html.EscapeString(display)
+	return display
 }
 
 func (h *ReputationHandler) leaderboardName(chatID, userID int64) string {
@@ -226,7 +234,7 @@ func (h *ReputationHandler) leaderboardName(chatID, userID int64) string {
 			return member.Username
 		}
 		if name := strings.Join(strings.Fields(member.FirstName), " "); name != "" {
-			return name
+			return shared.DefuseMentions(name)
 		}
 	}
 	return fmt.Sprint(userID)
@@ -235,9 +243,9 @@ func (h *ReputationHandler) leaderboardName(chatID, userID int64) string {
 func (h *ReputationHandler) memberDisplay(member *membership.Member) string {
 	display := shared.UserDisplay(member.Username, member.FirstName)
 	if display == "" {
-		display = fmt.Sprintf("%d", member.UserID)
+		return fmt.Sprintf("%d", member.UserID)
 	}
-	return html.EscapeString(display)
+	return display
 }
 
 func (h *ReputationHandler) reply(msg telego.Message, body string) error {

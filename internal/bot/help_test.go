@@ -3,6 +3,10 @@ package bot
 import (
 	"strings"
 	"testing"
+
+	"github.com/mymmrac/telego"
+
+	"github.com/veschin/bidlobot/internal/testutil"
 )
 
 // TestBuildHelpMarkdownContainsSections verifies the reference lists the
@@ -69,5 +73,22 @@ func TestHelpMarkdownV2Escaping(t *testing.T) {
 		if stars%2 != 0 {
 			t.Fatalf("owner=%v: odd number of bold markers (%d)", owner, stars)
 		}
+	}
+}
+
+func TestHelpSupergroupNoModerationAndNilFromSafe(t *testing.T) {
+	if strings.Contains(strings.ToLower(helpSupergroup), "модерац") {
+		t.Fatalf("helpSupergroup must not mention moderation, got %q", helpSupergroup)
+	}
+	mock := testutil.NewMockAPI()
+	a := &App{sender: mock, log: testLogger()}
+	if err := a.handleHelpSupergroup(nil, telego.Message{
+		Chat: telego.Chat{ID: -100, Type: telego.ChatTypeSupergroup},
+		From: nil,
+	}); err != nil {
+		t.Fatalf("handleHelpSupergroup with nil From returned error: %v", err)
+	}
+	if len(mock.Messages) != 1 || mock.Messages[0].ChatID != -100 {
+		t.Fatalf("expected fallback group reply when From==nil, got %+v", mock.Messages)
 	}
 }

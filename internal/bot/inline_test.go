@@ -169,3 +169,14 @@ func TestInlineResultsAreArticleType(t *testing.T) {
 		}
 	}
 }
+
+func TestInlineToResultsOmitsHTMLParseMode(t *testing.T) {
+	svc := newSvcForTest()
+	for _, r := range runQuery(svc, "stats <tag>") {
+		article := r.(*telego.InlineQueryResultArticle)
+		content := article.InputMessageContent.(*telego.InputTextMessageContent)
+		if content.ParseMode != "" {
+			t.Fatalf("inline slash command must use plain text (ParseMode==\"\"), got %q", content.ParseMode)
+		}
+	}
+}

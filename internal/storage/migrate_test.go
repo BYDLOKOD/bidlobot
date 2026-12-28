@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/veschin/bidlobot/internal/domain/captcha"
-	"github.com/veschin/bidlobot/internal/domain/gracekick"
 	"github.com/veschin/bidlobot/internal/domain/membership"
 	"github.com/veschin/bidlobot/internal/domain/monthstats"
 	"github.com/veschin/bidlobot/internal/domain/reputation"
@@ -620,12 +619,6 @@ func TestMigrateChatID_RekeysAllActiveChatBuckets(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	gkRepo := storage.NewGraceKickRepo(store.DB())
-	if err := gkRepo.Put(ctx, gracekick.Record{
-		AbsChatID: oldAbs, UserID: 9, TaggedAt: now, GraceDeadline: now.Add(time.Hour),
-	}); err != nil {
-		t.Fatal(err)
-	}
 	// Seed inactivity_settings, professions, profession_stacks, stats_month_imported_ids.
 	if err := store.DB().Update(func(tx *bolt.Tx) error {
 		if err := tx.Bucket([]byte("inactivity_settings")).Put(storage.ChatKey(oldAbs), []byte("72")); err != nil {
@@ -657,12 +650,9 @@ func TestMigrateChatID_RekeysAllActiveChatBuckets(t *testing.T) {
 		t.Fatalf("MigrateChatID: %v", err)
 	}
 	if report.ReputationRekeyed != 2 || report.GamesRekeyed != 5 || report.CaptchasRekeyed != 1 ||
-		report.GraceKickRekeyed != 1 || report.MenusRekeyed != 3 || report.DeferredRekeyed != 1 ||
+		report.MenusRekeyed != 3 || report.DeferredRekeyed != 1 ||
 		report.TikTokPruned != 1 || report.MonthImportedIDs != 1 {
 		t.Errorf("unexpected MigrationReport counters: %+v", report)
-	}
-	if gks, err := gkRepo.ListByChat(ctx, newAbs); err != nil || len(gks) != 1 || gks[0].AbsChatID != newAbs {
-		t.Errorf("gracekick at newAbs: %+v err=%v", gks, err)
 	}
 
 	lb, err := repRepo.Leaderboard(ctx, newAbs, 10)

@@ -211,12 +211,13 @@ const (
 
 // EvaluateMyChatMemberAdmission determines whether a my_chat_member update
 // should be admitted (owner added the bot), rejected (non-owner added it,
-// should leave silently), or ignored (not an add transition or not a
-// supergroup). This is a pure, wireable decision - the caller is
-// responsible for executing LeaveChat, RecordMyChatMember, onboarding
-// sends, and the owner DM notification.
+// should leave silently), or ignored (not an add transition or a private
+// chat). Checking regular groups and channels closes the bypass where a
+// non-owner adds the bot to a basic group and upgrades it to a supergroup.
 func EvaluateMyChatMemberAdmission(cmu telego.ChatMemberUpdated, ownerID int64) AdmissionDecision {
-	if cmu.Chat.Type != telego.ChatTypeSupergroup {
+	switch cmu.Chat.Type {
+	case telego.ChatTypeSupergroup, telego.ChatTypeGroup, telego.ChatTypeChannel:
+	default:
 		return AdmissionIgnore
 	}
 

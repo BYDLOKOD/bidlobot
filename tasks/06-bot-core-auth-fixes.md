@@ -2,13 +2,13 @@
 id: "06"
 title: "Fix bot core routing, shutdown, auth, menus and config validation"
 priority: "P0"
-status: "pending"
+status: done
 depends_on: ["G5"]
 gate_out: "G6"
 tz: ["FR-01", "FR-02", "FR-05", "FR-06", "FR-07", "FR-13", "FR-16", "FR-17", "FR-18", "NFR-01", "NFR-02", "NFR-03", "NFR-04"]
 scenarios: ["scenarios/05-bot-core-auth.feature"]
 contracts: ["docs/contracts/audit_findings.md"]
-files: ["cmd/bidlobot/main.go", "cmd/bidlobot/config.go", "cmd/bidlobot/games.go", "internal/bot/app.go", "internal/bot/health.go", "internal/bot/routes.go", "internal/bot/membership.go", "internal/bot/captcha.go", "internal/bot/rep_reaction.go", "internal/bot/reputation.go", "internal/bot/referral.go", "internal/bot/inline.go", "internal/bot/inactivity.go", "internal/bot/professions.go", "internal/bot/predicates.go", "internal/bot/cooldown.go", "internal/bot/setup.go", "internal/bot/games_battle.go", "internal/bot/games_dice.go", "internal/bot/games_quiz.go", "internal/bot/games_trivia.go", "internal/bot/owner_chats.go", "internal/bot/replay_test.go", "internal/storage/bolt.go", "internal/storage/keys.go", "internal/storage/migrate.go", "internal/text/messages.go"]
+files: ["cmd/bidlobot/main.go", "cmd/bidlobot/config.go", "cmd/bidlobot/games.go", "internal/bot/app.go", "internal/bot/health.go", "internal/bot/routes.go", "internal/bot/membership.go", "internal/bot/captcha.go", "internal/domain/captcha/service.go", "internal/bot/rep_reaction.go", "internal/bot/reputation.go", "internal/bot/referral.go", "internal/bot/inline.go", "internal/bot/inactivity.go", "internal/bot/professions.go", "internal/bot/predicates.go", "internal/bot/cooldown.go", "internal/bot/setup.go", "internal/bot/games.go", "internal/bot/games_battle.go", "internal/bot/games_dice.go", "internal/bot/games_duel.go", "internal/bot/owner_chats.go", "internal/bot/replay_test.go", "internal/storage/bolt.go", "internal/storage/keys.go", "internal/storage/migrate.go", "internal/text/messages.go"]
 verify: ["GOMAXPROCS=1 nice -n 19 go test -p 1 -race -count=1 ./cmd/bidlobot/... ./internal/bot/... ./internal/storage/..."]
 ---
 
@@ -30,4 +30,5 @@ Basis: FR-01, FR-02, FR-05..FR-07, FR-13, FR-16..FR-18, NFR-01..NFR-04 (audit fi
 
 ## Verification evidence
 
-Pending
+
+- GOMAXPROCS=1 nice -n 19 go test -p 1 -race -count=1 ./cmd/bidlobot/... ./internal/bot/... ./internal/storage/... ./internal/domain/captcha/... && go vet ./... && go build ./... | all 4 packages PASS under -race across 2 clean passes, dead packages cleanup/gracekick/gracekick_repo removed, Step 8 ACCEPT | pre-existing Task 09 docs/deploy edits untouched

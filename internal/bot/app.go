@@ -13,7 +13,6 @@ import (
 
 	"github.com/veschin/bidlobot/internal/domain/birthday"
 	"github.com/veschin/bidlobot/internal/domain/captcha"
-	"github.com/veschin/bidlobot/internal/domain/gracekick"
 	"github.com/veschin/bidlobot/internal/domain/membership"
 	"github.com/veschin/bidlobot/internal/domain/monthstats"
 	"github.com/veschin/bidlobot/internal/domain/stats"
@@ -39,7 +38,9 @@ const (
 type App struct {
 	bot         *telego.Bot
 	log         *slog.Logger
+	handlerMu   sync.Mutex
 	handler     *th.BotHandler
+	stopped     bool
 	adminCache  *shared.AdminCache
 	statsBuffer *stats.Buffer
 	monthBuffer *monthstats.Buffer
@@ -66,8 +67,8 @@ type App struct {
 	leaver ChatLeaver
 
 	// inFlight tracks handler goroutines AND background workers (e.g.
-	// cleanup kick worker) so that Stop can wait for them within
-	// ShutdownTimeout.
+	// captcha sweep, birthdays, deferred GC) so that Stop can wait for
+	// them within ShutdownTimeout.
 	inFlight sync.WaitGroup
 
 	// healthCheck is the optional /health introspection target. nil when
@@ -75,16 +76,11 @@ type App struct {
 	healthCheck  *healthChecker
 	healthServer *HealthServer
 
-	// dailyCleanup is the opt-in daily tag->grace->kick lifecycle. nil
-	// (the default) means the feature is off and nothing public ever
-	// happens. dailyAtMinUTC is minutes past 00:00 UTC at which the run
-	// fires.
-	dailyCleanup  *gracekick.Service
-	dailyAtMinUTC int
 	// botOwnerID is the required Telegram user ID of the bot owner.
 	// Only this user may add the bot to a supergroup; non-owner adds
 	// trigger an immediate LeaveChat.
 	botOwnerID        int64
+	botUsername       string
 	admissionAttempts AdmissionAttemptStore
 	// captchaSvc is the opt-in new-member captcha. nil (default) means
 	// the feature is off: no join messages, no buttons, no sweep.
@@ -154,6 +150,12 @@ func NewApp(bot *telego.Bot, sender shared.TelegramAPI, log *slog.Logger, adminC
 // owner-only admission control. Must be called before Run.
 func (a *App) SetBotOwnerID(ownerID int64) {
 	a.botOwnerID = ownerID
+}
+
+// SetBotUsername records the bot's Telegram username (from GetMe) so
+// textCommandPredicate ignores @otherbot-addressed commands.
+func (a *App) SetBotUsername(username string) {
+	a.botUsername = username
 }
 
 // SetAdmissionAttemptStore enables durable suppression of repeated
@@ -257,6 +259,13 @@ func (a *App) Run(ctx context.Context, statsH *stats.Handler) error {
 		return errors.New("bot: nil sender; construct App via NewApp with the tgclient wrapper")
 	}
 
+	a.handlerMu.Lock()
+	if a.stopped || ctx.Err() != nil {
+		a.handlerMu.Unlock()
+		return nil
+	}
+	a.handlerMu.Unlock()
+
 	// Bot-local poll loop instead of telego's UpdatesViaLongPolling: the
 	// loop must heartbeat /health after every successful getUpdates call
 	// (empty or not), and telego's internal loop offers no hook for that.
@@ -282,7 +291,13 @@ func (a *App) Run(ctx context.Context, statsH *stats.Handler) error {
 	if err != nil {
 		return err
 	}
+	a.handlerMu.Lock()
+	if a.stopped || ctx.Err() != nil {
+		a.handlerMu.Unlock()
+		return nil
+	}
 	a.handler = bh
+	a.handlerMu.Unlock()
 	// Registered first so it is the outermost frame: telegohandler runs
 	// every update on its own goroutine, and a panic anywhere below would
 	// otherwise kill the process.
@@ -291,21 +306,17 @@ func (a *App) Run(ctx context.Context, statsH *stats.Handler) error {
 
 	registerRoutes(bh, a, statsH)
 
-	go a.statsBuffer.Run(ctx, 60*time.Second)
+	if a.statsBuffer != nil {
+		a.statsBuffer.Run(ctx, 60*time.Second)
+	}
 	if a.monthBuffer != nil {
-		go a.monthBuffer.Run(ctx, 60*time.Second)
+		a.monthBuffer.Run(ctx, 60*time.Second)
 	}
 	if a.deferredQ != nil {
-		go a.runDeferredGC(ctx, 10*time.Minute)
-	}
-	if a.dailyCleanup != nil {
-		// Tracked in inFlight: this worker kicks members and writes bbolt,
-		// so Stop() must wait for an in-flight tick to unwind (it aborts
-		// promptly on ctx cancel) BEFORE main closes the DB.
 		a.inFlight.Add(1)
 		go func() {
 			defer a.inFlight.Done()
-			a.runDailyCleanup(ctx)
+			a.runDeferredGC(ctx, 10*time.Minute)
 		}()
 	}
 	if a.captchaSvc != nil {
@@ -363,17 +374,6 @@ func (a *App) Run(ctx context.Context, statsH *stats.Handler) error {
 	}
 }
 
-// AttachDailyCleanup enables the opt-in daily tag->grace->kick lifecycle.
-// atMinUTC is minutes past 00:00 UTC at which it fires (e.g. 600 = 10:00
-// UTC). Must be called before Run; a nil svc leaves the feature off.
-func (a *App) AttachDailyCleanup(svc *gracekick.Service, atMinUTC int) {
-	a.dailyCleanup = svc
-	if atMinUTC < 0 || atMinUTC >= 24*60 {
-		atMinUTC = 600
-	}
-	a.dailyAtMinUTC = atMinUTC
-}
-
 // AttachCaptcha enables the opt-in new-member captcha. Call before Run so
 // registerRoutes wires the join fanout and the callback predicate. A nil
 // svc leaves the feature off.
@@ -417,89 +417,25 @@ func (a *App) runCaptchaSweep(ctx context.Context, interval time.Duration) {
 	}
 }
 
-// runDailyCleanup fires once per day at dailyAtMinUTC. Each tick walks
-// every chat the bot administers WITH restrict rights and runs the
-// gracekick lifecycle there. One chat's failure is logged and never
-// aborts the rest. The loop exits promptly on ctx cancel; an in-flight
-// kick batch stops between kicks (cleanup.ExecuteCleanup selects on ctx).
-//
-// Restart safety: nextRun returns tomorrow's slot whenever "now" is
-// already past today's slot, so a restart after the daily time does not
-// re-fire today. A restart in the narrow window around the slot may run
-// twice; the lifecycle absorbs it (the sweep only acts past a deadline,
-// the tag phase skips members already holding a ticket and is batch
-// capped), so a duplicate run tags at most a few extra fresh members.
-func (a *App) runDailyCleanup(ctx context.Context) {
-	for {
-		now := time.Now().UTC()
-		next := nextDailyRun(now, a.dailyAtMinUTC)
-		timer := time.NewTimer(next.Sub(now))
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return
-		case <-timer.C:
-		}
-
-		chats, err := a.memberSvc.Store().ListChats(ctx)
-		if err != nil {
-			a.log.Warn("daily cleanup: list chats failed", "error", err)
-			continue
-		}
-		runAt := time.Now().UTC()
-		ran := 0
-		for _, c := range chats {
-			if c.BotStatus != membership.StatusAdministrator || !c.CanRestrict {
-				continue // cannot kick here - never tag what we cannot enforce
-			}
-			select {
-			case <-ctx.Done():
-				return
-			default:
-			}
-			sum, rerr := a.dailyCleanup.RunDaily(ctx, c.AbsChatID, runAt)
-			if rerr != nil {
-				a.log.Warn("daily cleanup: chat run failed",
-					"chat", c.AbsChatID, "error", rerr)
-				continue
-			}
-			ran++
-			if sum.Tagged > 0 || sum.Kicked > 0 || sum.Saved > 0 {
-				a.log.Info("daily cleanup ran",
-					"chat", c.AbsChatID, "tagged", sum.Tagged,
-					"kicked", sum.Kicked, "saved", sum.Saved, "failed", sum.Failed)
-			}
-		}
-		a.log.Info("daily cleanup tick complete", "chats_processed", ran)
-	}
-}
-
-// nextDailyRun returns the next UTC instant at atMin minutes past
-// midnight that is strictly after now (today's slot if still ahead, else
-// tomorrow's).
-func nextDailyRun(now time.Time, atMin int) time.Time {
-	now = now.UTC()
-	midnight := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
-	run := midnight.Add(time.Duration(atMin) * time.Minute)
-	if !run.After(now) {
-		run = run.Add(24 * time.Hour)
-	}
-	return run
-}
-
 // Stop runs the shutdown sequence:
 //  1. Tell the long-poll loop to stop accepting new updates (handler.StopWithContext).
-//  2. Wait for in-flight handlers up to ShutdownTimeout.
-//  3. Flush the stats buffer.
+//  2. Wait for in-flight handlers and tracked background loops up to ShutdownTimeout.
+//  3. Flush pending reaction-rep batches, then stop and flush stats/monthstats buffers.
 //  4. Stop the health listener.
 //
 // The order matters: in-flight handlers may still write to the stats
-// buffer, so flushing must happen after they have settled.
+// buffer, so stopping/flushing buffers must happen after they have settled
+// and before main closes bbolt.
 func (a *App) Stop() {
-	if a.handler != nil {
+	a.handlerMu.Lock()
+	a.stopped = true
+	bh := a.handler
+	a.handlerMu.Unlock()
+
+	if bh != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), ShutdownTimeout)
 		defer cancel()
-		if err := a.handler.StopWithContext(ctx); err != nil && !errors.Is(err, context.Canceled) {
+		if err := bh.StopWithContext(ctx); err != nil && !errors.Is(err, context.Canceled) {
 			a.log.Warn("handler stop", "error", err)
 		}
 	}
@@ -517,8 +453,19 @@ func (a *App) Stop() {
 		a.log.Warn("shutdown: in-flight handlers did not finish in time", "timeout", ShutdownTimeout)
 	}
 
-	a.statsBuffer.Flush()
+	if a.games != nil && a.games.Battle.Stop != nil {
+		a.games.Battle.Stop()
+	}
+	if a.repReactor != nil {
+		a.repReactor.FlushAll()
+	}
+
+	if a.statsBuffer != nil {
+		a.statsBuffer.Stop()
+		a.statsBuffer.Flush()
+	}
 	if a.monthBuffer != nil {
+		a.monthBuffer.Stop()
 		a.monthBuffer.Flush()
 	}
 
@@ -657,7 +604,14 @@ func (a *App) handleHelpDM(_ *th.Context, msg telego.Message) error {
 // DM cannot be delivered (user has not started the bot), it falls back to
 // a short group reply instead of leaving the user in silence.
 func (a *App) handleHelpSupergroup(_ *th.Context, msg telego.Message) error {
-	owner := msg.From != nil && msg.From.ID == a.botOwnerID
+	if msg.From == nil {
+		_, err := a.sender.SendMessage(context.Background(), &telego.SendMessageParams{
+			ChatID: telego.ChatID{ID: msg.Chat.ID},
+			Text:   helpSupergroup,
+		})
+		return err
+	}
+	owner := msg.From.ID == a.botOwnerID
 	_, err := a.sender.SendMessage(context.Background(), &telego.SendMessageParams{
 		ChatID:    telego.ChatID{ID: msg.From.ID},
 		Text:      buildHelpMarkdown(owner),
@@ -689,7 +643,7 @@ func (a *App) replySummarize(msg *telego.Message, reply string) error {
 	return nil
 }
 
-const helpSupergroup = `BidloBot - статистика, мини-игры и модерация.
+const helpSupergroup = `BidloBot - статистика, мини-игры и полезные утилиты чата.
 
   /stats         - обзор чата
   /stats top     - топ участников

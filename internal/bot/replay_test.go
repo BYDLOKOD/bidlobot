@@ -10,10 +10,8 @@ import (
 
 	"github.com/mymmrac/telego"
 
-	"github.com/veschin/bidlobot/internal/domain/cleanup"
 	"github.com/veschin/bidlobot/internal/domain/membership"
 	"github.com/veschin/bidlobot/internal/storage"
-	"github.com/veschin/bidlobot/internal/testutil"
 )
 
 // RecordedUpdate is one entry in a JSONL recording captured by the
@@ -140,31 +138,4 @@ func TestReplaySession2ProducesNoErrors(t *testing.T) {
 	// Just exercise the path; the recording is short and we mostly
 	// want assurance that no panic / no unexpected error fires.
 	_, _ = replayThroughDomain(t, "../../testdata/session2.jsonl")
-}
-
-// TestCleanupOnReplayedState wires the cleanup service against the
-// state produced by session1 and confirms PreviewInactive returns a
-// sensible answer (no candidates yet, since the recording is short).
-func TestCleanupOnReplayedState(t *testing.T) {
-	repo, _ := replayThroughDomain(t, "../../testdata/session1.jsonl")
-	ctx := context.Background()
-
-	chats, err := repo.ListChats(ctx)
-	if err != nil || len(chats) == 0 {
-		t.Skip("no chats registered in this recording")
-	}
-
-	api := testutil.NewMockAPI()
-	svc := cleanup.NewService(repo, api, testLogger())
-
-	// 24 hours is the minimum threshold per cleanup.MinThreshold.
-	preview, err := svc.PreviewInactive(ctx, chats[0].AbsChatID, 24*time.Hour, time.Now())
-	if err != nil {
-		t.Fatal(err)
-	}
-	// With a recording from a single day, candidates may be 0 - but
-	// the preview itself must populate the chat metadata correctly.
-	if !preview.InstalledAt.IsZero() && preview.ObservationWindow == 0 {
-		t.Errorf("InstalledAt set but ObservationWindow zero - bug in PreviewInactive")
-	}
 }

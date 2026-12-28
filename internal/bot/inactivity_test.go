@@ -12,6 +12,7 @@ import (
 	"github.com/mymmrac/telego"
 
 	"github.com/veschin/bidlobot/internal/domain/membership"
+	"github.com/veschin/bidlobot/internal/shared"
 	"github.com/veschin/bidlobot/internal/storage"
 	"github.com/veschin/bidlobot/internal/testutil"
 )
@@ -268,4 +269,48 @@ func inactivityTestButton(t *testing.T, edit *telego.EditMessageTextParams, labe
 	}
 	t.Fatalf("expected callback button %q in %#v", label, edit)
 	return ""
+}
+
+func TestInactivityIsInlineAdminSkipsDepartedAndUsesCache(t *testing.T) {
+	ctx := context.Background()
+	store, err := storage.NewBoltStore(filepath.Join(t.TempDir(), "inline-admin.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	repo := storage.NewMembershipRepo(store.DB())
+	if _, err := repo.UpsertMember(ctx, membership.MemberPatch{
+		UserID:    11,
+		AbsChatID: inactivityTestChat,
+		Status:    membership.StatusLeft,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	api := &inactivityTestAPI{MockAPI: testutil.NewMockAPI()}
+	api.ChatMembers["100123:11"] = telego.MemberStatusAdministrator
+	m := newInactivityMenu(api, repo, store.DB())
+	if m.isInlineAdmin(ctx, inactivityTestChat, 11) {
+		t.Fatal("locally departed member must be rejected without API lookup")
+	}
+	if len(api.Calls) != 0 {
+		t.Fatalf("departed member check made %d API calls, want 0", len(api.Calls))
+	}
+
+	// AdminCache hit answers isInlineAdmin without calling GetChatMember.
+	cacheAPI := testutil.NewMockAPI()
+	cacheAPI.AdminIDs[inactivityTestChat] = []int64{22}
+	m.admins = shared.NewAdminCache(cacheAPI, 999, testLogger())
+	if !m.isInlineAdmin(ctx, inactivityTestChat, 22) {
+		t.Fatal("expected cached admin 22 to be allowed")
+	}
+	if m.isInlineAdmin(ctx, inactivityTestChat, 23) {
+		t.Fatal("expected non-admin 23 to be denied from AdminCache")
+	}
+	if len(cacheAPI.Calls) != 1 {
+		t.Fatalf("expected 1 GetChatAdministrators fetch cached across calls, got %d", len(cacheAPI.Calls))
+	}
+	if len(api.Calls) != 0 {
+		t.Fatalf("AdminCache hit must not fall back to GetChatMember, got %d calls", len(api.Calls))
+	}
 }

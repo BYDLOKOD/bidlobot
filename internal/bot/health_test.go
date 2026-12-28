@@ -325,3 +325,21 @@ func isConnRefused(err error) bool {
 	}
 	return true // best-effort: any error after Stop is acceptable here
 }
+
+func TestHealthServerStopBeforeStartDoesNotDeadlock(t *testing.T) {
+	hc := newHealthChecker(nil, nil, "v1", "abc")
+	srv, err := newHealthServer(0, testLogger(), hc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		srv.Stop()
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("HealthServer.Stop() deadlocked when Start() was never called")
+	}
+}

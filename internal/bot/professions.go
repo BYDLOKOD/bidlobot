@@ -21,11 +21,12 @@ import (
 )
 
 const (
-	professionsPrefix = "pro:"
-	professionsText   = "Реестр профессий"
-	professionsStale  = "Меню устарело. Откройте новое через professions."
-	professionsTTL    = 30 * time.Minute
-	professionsPage   = 8
+	professionsPrefix               = "pro:"
+	professionsText                 = "Реестр профессий"
+	professionsStale                = "Меню устарело. Откройте новое через professions."
+	professionsTTL                  = 30 * time.Minute
+	professionsPage                 = 8
+	maxUnattachedProfessionsPerUser = 16
 
 	professionDirectory = 0
 	professionRoles     = 1
@@ -116,11 +117,38 @@ func (m *professionsMenu) results(_ context.Context, query telego.InlineQuery) (
 
 func (m *professionsMenu) offer(actor int64, mode int, focus, title, description string) *telego.InlineQueryResultArticle {
 	token := rand.Text()
+	now := time.Now()
 	m.mu.Lock()
-	delete(m.sessions, m.tokens[m.next])
-	m.tokens[m.next] = token
-	m.next = (m.next + 1) % len(m.tokens)
-	m.sessions[token] = &professionSession{actor: actor, mode: mode, focus: focus, until: time.Now().Add(professionsTTL)}
+	// Bound unattached tokens per actor so one user spamming inline
+	// queries cannot evict other users' live menus from the shared ring.
+	var unattachedCount int
+	var oldestTok string
+	var oldestUntil time.Time
+	for tok, s := range m.sessions {
+		s.mu.Lock()
+		isActorsUnattached := s.actor == actor && s.chat == 0
+		until := s.until
+		s.mu.Unlock()
+		if !isActorsUnattached {
+			continue
+		}
+		if !now.Before(until) {
+			delete(m.sessions, tok)
+			continue
+		}
+		unattachedCount++
+		if oldestTok == "" || until.Before(oldestUntil) {
+			oldestTok, oldestUntil = tok, until
+		}
+	}
+	if unattachedCount >= maxUnattachedProfessionsPerUser && oldestTok != "" {
+		delete(m.sessions, oldestTok)
+	} else {
+		delete(m.sessions, m.tokens[m.next])
+		m.tokens[m.next] = token
+		m.next = (m.next + 1) % len(m.tokens)
+	}
+	m.sessions[token] = &professionSession{actor: actor, mode: mode, focus: focus, until: now.Add(professionsTTL)}
 	m.mu.Unlock()
 	return &telego.InlineQueryResultArticle{
 		Type: telego.ResultTypeArticle, ID: token, Title: title, Description: description,

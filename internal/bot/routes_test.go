@@ -15,6 +15,7 @@ import (
 	"github.com/veschin/bidlobot/internal/domain/stats"
 	"github.com/veschin/bidlobot/internal/domain/summarize"
 	"github.com/veschin/bidlobot/internal/storage"
+	"github.com/veschin/bidlobot/internal/testutil"
 )
 
 // TestReactionFanoutAlwaysReachesMembership verifies that the fanout
@@ -190,5 +191,180 @@ func TestSupergroupMessageReachesMembershipMiddleware(t *testing.T) {
 	}
 	if m.MessageCount < 1 {
 		t.Fatalf("expected at least 1 message recorded, got %d", m.MessageCount)
+	}
+}
+
+func TestTextCommandPredicateForCaseAndBotTarget(t *testing.T) {
+	pred := textCommandPredicateFor("/итог", "bidlobot")
+	cases := []struct {
+		text string
+		want bool
+	}{
+		{"/итог", true},
+		{"/ИТОГ 50", true},
+		{"/итог@BidloBot 50", true},
+		{"/итог@otherbot 50", false},
+		{"/stats", false},
+	}
+	for _, tc := range cases {
+		got := pred(context.Background(), telego.Update{Message: &telego.Message{Text: tc.text}})
+		if got != tc.want {
+			t.Errorf("textCommandPredicateFor(%q) = %v, want %v", tc.text, got, tc.want)
+		}
+	}
+}
+
+func TestGateMsgLimitsNilFromByChat(t *testing.T) {
+	a := &App{cooldown: newCooldown(), log: testLogger()}
+	var calls atomic.Int32
+	wrapped := a.gateMsg("stats", time.Minute, func(_ *th.Context, _ telego.Message) error {
+		calls.Add(1)
+		return nil
+	})
+	msg := telego.Message{Chat: telego.Chat{ID: -100}, From: nil}
+	_ = wrapped(&th.Context{}, msg)
+	_ = wrapped(&th.Context{}, msg)
+	if calls.Load() != 1 {
+		t.Fatalf("nil From must still be cooldown-gated per chat, got %d calls", calls.Load())
+	}
+}
+
+func TestProfessionsOfferCapsUnattachedPerUserWithoutEvictingOthers(t *testing.T) {
+	m := newProfessionsMenu(nil, nil, nil)
+	victim := m.offer(1, professionDirectory, "", "v", "v")
+	victimTok := victim.ID
+	// Attacker spams 5000 inline queries.
+	for i := 0; i < 5000; i++ {
+		m.offer(999, professionDirectory, "", "spam", "spam")
+	}
+	if m.session(victimTok) == nil {
+		t.Fatal("attacker spamming unattached inline offers evicted victim's session")
+	}
+}
+
+// TestRegisterRoutesGameCommandRunsAllSupergroupObservers wires a real
+// th.BotHandler via registerRoutes and dispatches a supergroup /8ball
+// command, proving that registerGameRoutes runs AFTER all sgGroup.Use(...)
+// observers (membership, stats, rep-index, summarize).
+func TestRegisterRoutesGameCommandRunsAllSupergroupObservers(t *testing.T) {
+	store, err := storage.NewBoltStore(filepath.Join(t.TempDir(), "routes.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	memberRepo := storage.NewMembershipRepo(store.DB())
+	memberSvc := membership.NewService(memberRepo)
+	statsRepo := storage.NewStatsRepo(store.DB())
+	statsBuf := stats.NewBuffer(statsRepo, testLogger())
+	repRepo := storage.NewReputationRepo(store.DB())
+	reactor := NewRepReactor(repRepo, nil, &stubRepSender{}, testLogger())
+	sumBuf := summarize.NewBuffer(summarize.BufferConfig{MaxPerChat: 100})
+	sumSvc := summarize.NewService(sumBuf, nil, summarize.Config{}, testLogger())
+
+	var gameHandled atomic.Int32
+	done := make(chan struct{})
+	a := &App{
+		log:         testLogger(),
+		memberSvc:   memberSvc,
+		statsBuffer: statsBuf,
+		repReactor:  reactor,
+		summarize:   sumSvc,
+		cooldown:    newCooldown(),
+		games: &GamesRegistry{
+			Guess: func(_ *th.Context, _ telego.Message) error {
+				gameHandled.Add(1)
+				close(done)
+				return nil
+			},
+		},
+	}
+
+	updates := make(chan telego.Update, 2)
+	bh, err := th.NewBotHandler(&telego.Bot{}, updates)
+	if err != nil {
+		t.Fatalf("NewBotHandler: %v", err)
+	}
+	registerRoutes(bh, a, &stats.Handler{})
+
+	go func() { _ = bh.Start() }()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = bh.StopWithContext(ctx)
+	})
+
+	const chatID int64 = -100999888
+	const userID int64 = 4242
+	const cmdMsgID = 77
+	const textMsgID = 78
+	// 1. Game slash command: must pass through sgGroup.Use(...) observers
+	// (e.g. repAuthorIndexMiddleware) before reaching the game handler.
+	updates <- telego.Update{
+		UpdateID: 1,
+		Message: &telego.Message{
+			MessageID: cmdMsgID,
+			Date:      time.Now().Unix(),
+			Chat:      telego.Chat{ID: chatID, Type: telego.ChatTypeSupergroup},
+			From:      &telego.User{ID: userID, Username: "alice", FirstName: "Alice"},
+			Text:      "/guess 42",
+		},
+	}
+	// 2. Ordinary message: passes through membership, stats, rep-index, and summarize.
+	updates <- telego.Update{
+		UpdateID: 2,
+		Message: &telego.Message{
+			MessageID: textMsgID,
+			Date:      time.Now().Unix(),
+			Chat:      telego.Chat{ID: chatID, Type: telego.ChatTypeSupergroup},
+			From:      &telego.User{ID: userID, Username: "alice", FirstName: "Alice"},
+			Text:      "обычное сообщение",
+		},
+	}
+	close(updates)
+
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for /guess handler via registerRoutes")
+	}
+
+	// Wait for handler to finish draining both updates cleanly.
+	stopCtx, stopCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer stopCancel()
+	_ = bh.StopWithContext(stopCtx)
+
+	if gameHandled.Load() != 1 {
+		t.Fatalf("game handler calls = %d, want 1", gameHandled.Load())
+	}
+	if _, ok := reactor.index.Lookup(msgKey{chatID: chatID, msgID: cmdMsgID}); !ok {
+		t.Fatal("rep author index observer missed /guess game command (sgGroup.Use must precede registerGameRoutes)")
+	}
+	absChat := storage.AbsChatID(chatID)
+	m, err := memberRepo.GetMember(context.Background(), userID, absChat)
+	if err != nil || m.MessageCount < 1 {
+		t.Fatalf("membership observer missed supergroup message: member=%+v err=%v", m, err)
+	}
+	statsBuf.Flush()
+	userStats, err := statsRepo.Get(context.Background(), userID, absChat)
+	if err != nil || userStats.MessageCount < 1 {
+		t.Fatalf("stats observer missed supergroup message: stats=%+v err=%v", userStats, err)
+	}
+	if _, ok := reactor.index.Lookup(msgKey{chatID: chatID, msgID: textMsgID}); !ok {
+		t.Fatal("rep author index observer missed supergroup message")
+	}
+	if got := sumSvc.Available(absChat); got < 1 {
+		t.Fatalf("summarize observer missed supergroup message: available=%d", got)
+	}
+}
+
+func TestAppStopBeforeRunPreventsStart(t *testing.T) {
+	a := &App{
+		sender: testutil.NewMockAPI(),
+		log:    testLogger(),
+	}
+	a.Stop()
+	if err := a.Run(context.Background(), &stats.Handler{}); err != nil {
+		t.Fatalf("Run after Stop returned error: %v", err)
 	}
 }

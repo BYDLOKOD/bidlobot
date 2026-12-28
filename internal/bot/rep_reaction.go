@@ -28,7 +28,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"html"
 	"log/slog"
 	"math/rand/v2"
 	"strconv"
@@ -276,13 +275,17 @@ func (r *repReactor) Handle(_ *th.Context, reaction telego.MessageReactionUpdate
 		return nil
 	}
 
-	kind, tracked := repEmojiToKind(reaction.NewReaction)
+	// Compute newly added reactions (NewReaction \ OldReaction) so a
+	// Premium user who already had 👍 and adds 🔥 does not re-trigger rep.
+	added := addedReactions(reaction.OldReaction, reaction.NewReaction)
+	kind, tracked := repEmojiToKind(added)
 	r.log.Info("rep reaction update",
 		"chat_id", reaction.Chat.ID,
 		"message_id", reaction.MessageID,
 		"user_id", reaction.User.ID,
 		"new", reactionEmojis(reaction.NewReaction),
 		"old", reactionEmojis(reaction.OldReaction),
+		"added", reactionEmojis(added),
 		"kind", kindName(kind),
 		"tracked", tracked,
 	)
@@ -357,9 +360,41 @@ func (r *repReactor) isAdmin(absChatID, userID int64) (bool, bool) {
 	return isAdmin, true
 }
 
-// repEmojiToKind maps the first tracked emoji in NewReaction to a
-// reputation kind. Returns tracked=false for custom (premium) emoji and
-// untracked reactions.
+// FlushAll stops pending batch timers and synchronously flushes every
+// buffered reaction-rep batch. Nil-receiver safe; called on App.Stop().
+func (r *repReactor) FlushAll() {
+	if r == nil || r.batch == nil {
+		return
+	}
+	r.batch.FlushAll()
+}
+
+// addedReactions returns the subset of newR whose emoji was not already
+// present in oldR. Custom/non-emoji reactions are ignored.
+func addedReactions(oldR, newR []telego.ReactionType) []telego.ReactionType {
+	if len(oldR) == 0 {
+		return newR
+	}
+	prev := make(map[string]struct{}, len(oldR))
+	for _, rt := range oldR {
+		if e, ok := rt.(*telego.ReactionTypeEmoji); ok {
+			prev[e.Emoji] = struct{}{}
+		}
+	}
+	var added []telego.ReactionType
+	for _, rt := range newR {
+		e, ok := rt.(*telego.ReactionTypeEmoji)
+		if !ok {
+			continue
+		}
+		if _, existed := prev[e.Emoji]; !existed {
+			added = append(added, e)
+		}
+	}
+	return added
+}
+
+// repEmojiToKind maps the first tracked emoji in rs to a reputation kind.
 func repEmojiToKind(rs []telego.ReactionType) (kind reputation.Kind, tracked bool) {
 	for _, rt := range rs {
 		e, ok := rt.(*telego.ReactionTypeEmoji)
@@ -398,13 +433,14 @@ func kindName(k reputation.Kind) string {
 
 // repDisplay renders an inert, HTML-escaped display name for the rep
 // report, falling back to the numeric ID when neither handle nor name
-// is known (mirrors the /praise command rendering).
+// is known (mirrors the /praise command rendering). shared.UserDisplay
+// already returns HTML-escaped, @-defused output.
 func repDisplay(username, firstName string, userID int64) string {
 	d := shared.UserDisplay(username, firstName)
 	if d == "" {
 		return strconv.FormatInt(userID, 10)
 	}
-	return html.EscapeString(d)
+	return d
 }
 
 // repDelta mirrors the balance math in storage.ReputationRepo.Apply so
@@ -620,6 +656,24 @@ func (b *repBatcher) flush(chatID int64) {
 		}
 	}
 	b.log.Info("rep batcher flushed", "chat_id", chatID, "events", len(events), "messages", len(texts))
+}
+
+// FlushAll stops every pending timer and flushes all buffered chats
+// synchronously so shutdown does not drop credited reaction notices.
+func (b *repBatcher) FlushAll() {
+	b.mu.Lock()
+	chatIDs := make([]int64, 0, len(b.pending))
+	for chatID, batch := range b.pending {
+		if batch.timer != nil {
+			batch.timer.Stop()
+		}
+		chatIDs = append(chatIDs, chatID)
+	}
+	b.mu.Unlock()
+
+	for _, chatID := range chatIDs {
+		b.flush(chatID)
+	}
 }
 
 // composeRepMessage renders the combined rep report in the classic

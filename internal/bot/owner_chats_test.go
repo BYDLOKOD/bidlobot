@@ -3,6 +3,7 @@ package bot
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -271,4 +272,39 @@ func lastEdit(t *testing.T, sender *testutil.MockAPI) *telego.EditMessageTextPar
 	}
 	t.Fatal("expected EditMessageText call")
 	return nil
+}
+
+func TestOwnerChatsPaginatesOver25Chats(t *testing.T) {
+	a, repo, sender, _ := newOwnerChatsTestApp(t)
+	now := time.Now().UTC()
+	for i := 1; i <= 30; i++ {
+		if err := repo.UpsertChat(context.Background(), membership.Chat{
+			AbsChatID:    int64(100000 + i),
+			Title:        fmt.Sprintf("Chat %02d", i),
+			Type:         telego.ChatTypeSupergroup,
+			BotStatus:    membership.StatusAdministrator,
+			LastUpdateAt: now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	msg := telego.Message{
+		Chat: telego.Chat{ID: 777, Type: telego.ChatTypePrivate},
+		From: &telego.User{ID: 777},
+	}
+	if err := a.handleOwnerChats(nil, msg); err != nil {
+		t.Fatal(err)
+	}
+	if len(sender.Messages) != 2 {
+		t.Fatalf("expected 2 paginated messages for 30 chats, got %d", len(sender.Messages))
+	}
+	if len(sender.Messages[0].Keyboard.InlineKeyboard) != 25 {
+		t.Fatalf("page 1 button count = %d, want 25", len(sender.Messages[0].Keyboard.InlineKeyboard))
+	}
+	if len(sender.Messages[1].Keyboard.InlineKeyboard) != 5 {
+		t.Fatalf("page 2 button count = %d, want 5", len(sender.Messages[1].Keyboard.InlineKeyboard))
+	}
+	if !strings.Contains(sender.Messages[1].Text, "(продолжение)") {
+		t.Fatalf("page 2 missing continuation header: %q", sender.Messages[1].Text)
+	}
 }

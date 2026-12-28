@@ -157,3 +157,32 @@ func TestConfig_AggregateUsesErrorsJoin(t *testing.T) {
 		t.Fatal("error should be wrapped")
 	}
 }
+
+func TestConfig_RejectsMalformedBooleansAndBlankPI(t *testing.T) {
+	dir := t.TempDir()
+	cases := []struct {
+		name string
+		env  map[string]string
+		want string
+	}{
+		{"bad CAPTCHA_ENABLED", map[string]string{"CAPTCHA_ENABLED": "ture"}, "CAPTCHA_ENABLED"},
+		{"bad BIRTHDAY_ENABLED", map[string]string{"BIRTHDAY_ENABLED": "maybe"}, "BIRTHDAY_ENABLED"},
+		{"blank PI_BINARY", map[string]string{"PI_BINARY": "   "}, "PI_BINARY"},
+		{"blank PI_MODEL", map[string]string{"PI_MODEL": "   "}, "PI_MODEL"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("TG_BOT_TOKEN", validToken)
+			t.Setenv("DB_PATH", dir)
+			t.Setenv("LOG_LEVEL", "info")
+			t.Setenv("BOT_OWNER_ID", "12345")
+			for k, v := range tc.env {
+				t.Setenv(k, v)
+			}
+			err := loadConfig().Validate()
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("expected error containing %q, got %v", tc.want, err)
+			}
+		})
+	}
+}

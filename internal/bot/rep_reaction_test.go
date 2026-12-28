@@ -761,3 +761,72 @@ func TestRepReactorOwnerRepostCarriesQuote(t *testing.T) {
 
 // silence the unused-import guard for sync in case stubs change.
 var _ = sync.Mutex{}
+
+func TestRepReactorIgnoresPreExistingReactionOnSecondEmoji(t *testing.T) {
+	r, _, store, cleanup := newRepReactorForTest(t)
+	defer cleanup()
+	r.RecordMessage(&telego.Message{
+		MessageID: 33,
+		Chat:      telego.Chat{ID: -1001234567890},
+		From:      aliceUser,
+	})
+	// Premium user already had 👍 in OldReaction and adds 🔥 in NewReaction.
+	upd := telego.MessageReactionUpdated{
+		Chat:      telego.Chat{ID: -1001234567890},
+		MessageID: 33,
+		User:      bobUser,
+		OldReaction: []telego.ReactionType{
+			&telego.ReactionTypeEmoji{Emoji: emojiLike},
+		},
+		NewReaction: []telego.ReactionType{
+			&telego.ReactionTypeEmoji{Emoji: emojiLike},
+			&telego.ReactionTypeEmoji{Emoji: "🔥"},
+		},
+	}
+	if err := r.Handle(nil, upd); err != nil {
+		t.Fatal(err)
+	}
+	bal, err := store.Balance(context.Background(), 1001234567890, aliceUser.ID, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bal != 10 {
+		t.Fatalf("existing 👍 in OldReaction must NOT award rep again; alice balance=%d want 10", bal)
+	}
+}
+
+func TestRepDisplayNoDoubleEscape(t *testing.T) {
+	got := repDisplay("", "Tom & Jerry", 42)
+	if strings.Contains(got, "&amp;amp;") {
+		t.Fatalf("repDisplay double-escaped HTML: %q", got)
+	}
+	if got != "Tom &amp; Jerry" {
+		t.Fatalf("repDisplay = %q, want %q", got, "Tom &amp; Jerry")
+	}
+}
+
+func TestRepReactorFlushAllDrainsImmediately(t *testing.T) {
+	r, sender, _, cleanup := newRepReactorForTest(t)
+	defer cleanup()
+	r.batch.window = time.Hour
+
+	r.RecordMessage(&telego.Message{
+		MessageID: 55,
+		Chat:      telego.Chat{ID: -1001234567890},
+		From:      aliceUser,
+		Text:      "pending flush",
+	})
+	if err := r.Handle(nil, reactionFor(bobUser, 55, emojiLike)); err != nil {
+		t.Fatal(err)
+	}
+	r.FlushAll()
+
+	sender.mu.Lock()
+	defer sender.mu.Unlock()
+	if len(sender.Sent) != 1 {
+		t.Fatalf("FlushAll must send pending batch immediately, got %d sends", len(sender.Sent))
+	}
+	if !strings.Contains(sender.Sent[0].Text, "pending flush") {
+		t.Fatalf("unexpected flushed text: %q", sender.Sent[0].Text)
+	}
+}

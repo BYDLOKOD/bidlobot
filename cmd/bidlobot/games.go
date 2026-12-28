@@ -63,6 +63,7 @@ func buildGames(db *bbolt.DB, sender *tgclient.Client, botUsername string, admin
 		Battle: bot.BattleRoutes{
 			Slash:            battleHandler.HandleBattle,
 			ReactionObserver: battleHandler.ObserveReaction,
+			Stop:             battleHandler.Stop,
 		},
 		Quiz: bot.QuizRoutes{
 			Slash:             quizHandler.HandleQuiz,

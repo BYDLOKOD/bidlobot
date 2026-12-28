@@ -106,8 +106,8 @@ func (h *DuelHandler) HandleDuel(_ *th.Context, msg telego.Message) error {
 		return h.reply(msg, "С самим собой дуэль не выйдет. Вызовите кого-нибудь другого.")
 	}
 
-	// Render both sides as INERT text (handle without '@'); a duel is
-	// not a sanctioned notifying surface (only the gracekick tag is).
+	// Render both sides as INERT text (handle without '@'); duel
+	// announcements must never ping participants.
 	opponentDisplay := shared.UserDisplay(opMember.Username, opMember.FirstName)
 	if opponentDisplay == "" {
 		opponentDisplay = fmt.Sprintf("участник %d", opMember.UserID)

@@ -69,13 +69,6 @@ func MonthStatsSummaryKey(absChatID int64, month string) []byte {
 // MonthStatsImportedIDPrefix scans all imported IDs for a given chat.
 func MonthStatsImportedIDPrefix(absChatID int64) []byte { return keyf("mii:%020d:", absChatID) }
 
-// GraceKickKey is one open grace ticket for (chat, user). The chat id
-// leads so GraceKickChatPrefix scans a whole chat's open tickets in one
-// cursor pass during the daily sweep.
-func GraceKickKey(absChatID, userID int64) []byte { return keyf("gk:%020d:%020d", absChatID, userID) }
-
-func GraceKickChatPrefix(absChatID int64) []byte { return keyf("gk:%020d:", absChatID) }
-
 // CaptchaKey is one open captcha challenge, keyed by its 16-hex id.
 func CaptchaKey(challengeID string) []byte { return keyf("cc:%s", challengeID) }
 

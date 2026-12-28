@@ -52,6 +52,7 @@ type GamesRegistry struct {
 type BattleRoutes struct {
 	Slash            th.MessageHandler
 	ReactionObserver th.MessageReactionHandler
+	Stop             func()
 }
 
 // QuizRoutes is the slash + callback surface shared by the quiz and

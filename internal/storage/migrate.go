@@ -10,7 +10,6 @@ import (
 	bolt "go.etcd.io/bbolt"
 
 	"github.com/veschin/bidlobot/internal/domain/captcha"
-	"github.com/veschin/bidlobot/internal/domain/gracekick"
 	"github.com/veschin/bidlobot/internal/domain/membership"
 	"github.com/veschin/bidlobot/internal/domain/monthstats"
 	"github.com/veschin/bidlobot/internal/domain/referral"
@@ -47,7 +46,6 @@ type MigrationReport struct {
 	ReputationRekeyed int
 	GamesRekeyed      int
 	CaptchasRekeyed   int
-	GraceKickRekeyed  int
 	MenusRekeyed      int
 	DeferredRekeyed   int
 	TikTokPruned      int
@@ -126,9 +124,6 @@ func MigrateChatID(_ context.Context, db *bolt.DB, oldAbs, newAbs int64) (*Migra
 		}
 		if err := migrateCaptchas(tx, oldAbs, newAbs, report); err != nil {
 			return fmt.Errorf("captchas: %w", err)
-		}
-		if err := migrateGraceKick(tx, oldAbs, newAbs, report); err != nil {
-			return fmt.Errorf("gracekick: %w", err)
 		}
 		if err := migrateMemberMenus(tx, oldAbs, newAbs, report); err != nil {
 			return fmt.Errorf("membermenus: %w", err)
@@ -1005,35 +1000,6 @@ func migrateCaptchas(tx *bolt.Tx, oldAbs, newAbs int64, report *MigrationReport)
 				return err
 			}
 		}
-	}
-	return nil
-}
-
-func migrateGraceKick(tx *bolt.Tx, oldAbs, newAbs int64, report *MigrationReport) error {
-	bkt := tx.Bucket(bktGraceKick)
-	if bkt == nil {
-		return nil
-	}
-	for _, row := range snapshotPrefix(bkt, GraceKickChatPrefix(oldAbs)) {
-		var rec gracekick.Record
-		if err := json.Unmarshal(row.val, &rec); err != nil {
-			return fmt.Errorf("decode gracekick %s: %w", row.key, err)
-		}
-		rec.AbsChatID = newAbs
-		newKey := GraceKickKey(newAbs, rec.UserID)
-		if bkt.Get(newKey) == nil {
-			buf, err := json.Marshal(&rec)
-			if err != nil {
-				return err
-			}
-			if err := bkt.Put(newKey, buf); err != nil {
-				return err
-			}
-		}
-		if err := bkt.Delete(row.key); err != nil {
-			return err
-		}
-		report.GraceKickRekeyed++
 	}
 	return nil
 }

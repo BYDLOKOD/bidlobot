@@ -33,15 +33,17 @@ func captchaChatMemberHandler(svc *captcha.Service, log *slog.Logger) th.ChatMem
 		if cmu.Chat.Type != telego.ChatTypeSupergroup {
 			return nil
 		}
-		newStatus := cmu.NewChatMember.MemberStatus()
-		if newStatus != "member" {
+		// Only a genuine transition from non-member (left, kicked, or
+		// restricted with is_member=false) to active member triggers a
+		// captcha. restricted(is_member=true) -> member is our own unmute
+		// path and must NOT re-trigger.
+		if cmu.OldChatMember == nil || cmu.NewChatMember == nil {
 			return nil
 		}
-		// Only a fresh join (left/kicked -> member) triggers a captcha.
-		// restricted -> member is the unmute path; acting there would
-		// post a second captcha for a challenge the service just cleared.
-		oldStatus := cmu.OldChatMember.MemberStatus()
-		if oldStatus != "left" && oldStatus != "kicked" {
+		if cmu.OldChatMember.MemberIsMember() || !cmu.NewChatMember.MemberIsMember() {
+			return nil
+		}
+		if cmu.NewChatMember.MemberStatus() != telego.MemberStatusMember {
 			return nil
 		}
 
@@ -68,10 +70,12 @@ func captchaCallbackHandler(svc *captcha.Service, log *slog.Logger) th.CallbackQ
 		parts := strings.Split(query.Data, ":")
 		// ["cap", "ans", "<challengeID>", "<answer>"]
 		if len(parts) != 4 || parts[0] != "cap" || parts[1] != "ans" {
+			svc.AnswerExpired(ctx.Context(), query.ID)
 			return nil
 		}
 		answer, err := strconv.Atoi(parts[3])
 		if err != nil {
+			svc.AnswerExpired(ctx.Context(), query.ID)
 			return nil
 		}
 		if err := svc.OnAnswer(ctx.Context(), query, parts[2], answer); err != nil {

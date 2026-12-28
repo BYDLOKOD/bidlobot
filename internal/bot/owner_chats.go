@@ -49,26 +49,43 @@ func (a *App) handleOwnerChats(_ *th.Context, msg telego.Message) error {
 		return err
 	}
 
-	var text strings.Builder
-	text.WriteString("Чаты, где бот сейчас работает:\n")
-	rows := make([][]telego.InlineKeyboardButton, 0, len(active))
-	for i, chat := range active {
-		name := ownerChatName(chat)
-		fmt.Fprintf(&text, "\n%d. %s\n   ID: -%d\n   Статус: %s\n", i+1, name, chat.AbsChatID, chat.BotStatus)
-		rows = append(rows, []telego.InlineKeyboardButton{{
-			Text:         "Отозвать · " + name,
-			CallbackData: fmt.Sprintf("%sask:%d", ownerChatsCallbackPrefix, chat.AbsChatID),
-		}})
-	}
+	const maxChatsPerMsg = 25
+	const maxTextRunes = 3600
 
-	_, err = a.sender.SendMessage(context.Background(), &telego.SendMessageParams{
-		ChatID: telego.ChatID{ID: msg.Chat.ID},
-		Text:   strings.TrimSpace(text.String()),
-		ReplyMarkup: &telego.InlineKeyboardMarkup{
-			InlineKeyboard: rows,
-		},
-	})
-	return err
+	startIdx := 0
+	for startIdx < len(active) {
+		var text strings.Builder
+		if startIdx == 0 {
+			text.WriteString("Чаты, где бот сейчас работает:\n")
+		} else {
+			text.WriteString("Чаты, где бот сейчас работает (продолжение):\n")
+		}
+		rows := make([][]telego.InlineKeyboardButton, 0, maxChatsPerMsg)
+		for startIdx < len(active) && len(rows) < maxChatsPerMsg {
+			chat := active[startIdx]
+			name := ownerChatName(chat)
+			entry := fmt.Sprintf("\n%d. %s\n   ID: -%d\n   Статус: %s\n", startIdx+1, name, chat.AbsChatID, chat.BotStatus)
+			if len(rows) > 0 && len([]rune(text.String()))+len([]rune(entry)) > maxTextRunes {
+				break
+			}
+			text.WriteString(entry)
+			rows = append(rows, []telego.InlineKeyboardButton{{
+				Text:         "Отозвать · " + name,
+				CallbackData: fmt.Sprintf("%sask:%d", ownerChatsCallbackPrefix, chat.AbsChatID),
+			}})
+			startIdx++
+		}
+		if _, err = a.sender.SendMessage(context.Background(), &telego.SendMessageParams{
+			ChatID: telego.ChatID{ID: msg.Chat.ID},
+			Text:   strings.TrimSpace(text.String()),
+			ReplyMarkup: &telego.InlineKeyboardMarkup{
+				InlineKeyboard: rows,
+			},
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func currentBotChats(chats []membership.Chat) []membership.Chat {
