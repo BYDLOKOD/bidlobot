@@ -2,13 +2,13 @@
 id: "02"
 title: "Fix bbolt MigrateChatID and storage repo atomicity"
 priority: "P0"
-status: "pending"
+status: done
 depends_on: ["G1"]
 gate_out: "G2"
 tz: ["FR-02", "FR-03", "FR-04", "FR-06", "FR-07", "FR-13", "FR-14", "FR-15", "FR-16", "FR-18", "NFR-02"]
 scenarios: ["scenarios/02-storage-migration.feature"]
 contracts: ["docs/contracts/audit_findings.md", "docs/contracts/function_map.md"]
-files: ["internal/storage/bolt.go", "internal/storage/migrate.go", "internal/storage/migrate_test.go", "internal/storage/captcha_repo.go", "internal/storage/deferred_repo.go", "internal/storage/deferred_repo_test.go"]
+files: ["internal/storage/bolt.go", "internal/storage/migrate.go", "internal/storage/migrate_test.go", "internal/storage/captcha_repo.go", "internal/storage/captcha_repo_test.go", "internal/storage/deferred_repo.go", "internal/storage/deferred_repo_test.go", "internal/storage/referral_repo.go"]
 verify: ["GOMAXPROCS=1 nice -n 19 go test -p 1 -race -count=1 ./internal/storage/..."]
 ---
 
@@ -30,4 +30,5 @@ Basis: FR-02, FR-03, FR-04, FR-06, FR-07, FR-13, FR-14, FR-15, FR-16, FR-18, NFR
 
 ## Verification evidence
 
-Pending
+
+- GOMAXPROCS=1 nice -n 19 go test -p 1 -race -count=1 ./internal/storage/... | ok github.com/veschin/bidlobot/internal/storage 1.132s, 0 races, all S1..S6 regression tests PASS | unit/integration on temp bbolt DB

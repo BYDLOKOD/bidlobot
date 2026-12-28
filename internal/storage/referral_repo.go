@@ -218,10 +218,14 @@ func (r *ReferralRepo) DeleteReferral(_ context.Context, absChatID int64, id uin
 			if svcData := svcBkt.Get(ReferralServiceKey(absChatID, ref.ServiceID)); svcData != nil {
 				var svc referral.Service
 				if err := json.Unmarshal(svcData, &svc); err == nil {
-					_ = svcBkt.Delete(ReferralServiceKey(absChatID, ref.ServiceID))
+					if err := svcBkt.Delete(ReferralServiceKey(absChatID, ref.ServiceID)); err != nil {
+						return err
+					}
 					nameBkt := tx.Bucket(bktReferralServicesName)
 					if nameBkt != nil {
-						_ = nameBkt.Delete(ReferralServiceNameKey(absChatID, svc.NameKey))
+						if err := nameBkt.Delete(ReferralServiceNameKey(absChatID, svc.NameKey)); err != nil {
+							return err
+						}
 					}
 				}
 			}

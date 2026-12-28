@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"time"
@@ -56,23 +57,30 @@ func (r *CaptchaRepo) Get(_ context.Context, id string) (*captcha.Challenge, err
 }
 
 func (r *CaptchaRepo) Delete(_ context.Context, id string) error {
-	// The user index is keyed by (chat, user), not id; to remove it we
-	// read the challenge first. A missing challenge is a silent no-op.
-	var idx []byte
-	_ = r.db.View(func(tx *bolt.Tx) error {
-		v := tx.Bucket(bktCaptcha).Get(CaptchaKey(id))
-		if v != nil {
+	// Lookup and delete in one atomic write transaction; only remove the
+	// user index if it still points at this exact challenge ID so a stale
+	// delete cannot orphan a newer challenge created on rejoin.
+	return r.db.Update(func(tx *bolt.Tx) error {
+		capBkt := tx.Bucket(bktCaptcha)
+		idxBkt := tx.Bucket(bktCaptchaUser)
+		if capBkt == nil {
+			return nil
+		}
+		key := CaptchaKey(id)
+		var idx []byte
+		if v := capBkt.Get(key); v != nil {
 			var c captcha.Challenge
 			if json.Unmarshal(v, &c) == nil {
 				idx = CaptchaUserIndex(c.AbsChatID, c.UserID)
 			}
 		}
-		return nil
-	})
-	return r.db.Update(func(tx *bolt.Tx) error {
-		_ = tx.Bucket(bktCaptcha).Delete(CaptchaKey(id))
-		if idx != nil {
-			_ = tx.Bucket(bktCaptchaUser).Delete(idx)
+		if err := capBkt.Delete(key); err != nil {
+			return err
+		}
+		if idx != nil && idxBkt != nil && bytes.Equal(idxBkt.Get(idx), []byte(id)) {
+			if err := idxBkt.Delete(idx); err != nil {
+				return err
+			}
 		}
 		return nil
 	})
