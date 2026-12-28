@@ -4,24 +4,24 @@
 
 ## Сводка по задачам
 
-| Задача | Область | Критич. / Выс. | Сред. / Низк. |
-|---|---|---|---|
-| `01` | RDD-каркас, пустые директории, `.gitignore`/`.dockerignore` (`/env`, `.omp/`) | 1 | 2 |
-| `02` | `internal/storage/` (`MigrateChatID`, `bolt.go`, `captcha_repo`, `deferred_repo`) | 4 | 2 |
-| `03` | `internal/shared/` (`ratelimit`, `retry`, `tgclient`, `admin`, `format`) | 4 | 4 |
-| `05` | `internal/domain/` и `internal/games/` (гонки, HTML-инъекция, `pi_runner`, `stats`, `quiz`/`battle`, `captcha`, `membership`) | 8 | 12 |
-| `06` | `cmd/bidlobot/` и `internal/bot/` core (wiring, shutdown, `routes.go`, `admission`, `rep_reaction`, `referral`, `inline`, `config`) | 8 | 11 |
-| `07` | `internal/bot/` медиа/контент/очередь (SSRF, `/flush`, `tiktok`, `instagram`, `xpost`, `youtube`, `summarize`, `MessageThreadID`) | 10 | 8 |
-| `09` | CI/CD, Docker, backup/deploy-скрипты и синхронизация `docs/llm/*`, `README.md`, `CLAUDE.md` | 4 | 10 |
+| Задача | Область | Статус | Критич. / Выс. | Сред. / Низк. |
+|---|---|---|---|---|
+| `01` | RDD-каркас, пустые директории, `.gitignore`/`.dockerignore` (`/env`, `.omp/`) | `done` | 1 | 2 |
+| `02` | `internal/storage/` (`MigrateChatID`, `bolt.go`, `captcha_repo`, `deferred_repo`) | `done` | 4 | 2 |
+| `03` | `internal/shared/` (`ratelimit`, `retry`, `tgclient`, `admin`, `format`) | `done` | 4 | 4 |
+| `05` | `internal/domain/` и `internal/games/` (гонки, HTML-инъекция, `pi_runner`, `stats`, `quiz`/`battle`, `captcha`, `membership`) | `done` | 8 | 12 |
+| `06` | `cmd/bidlobot/` и `internal/bot/` core (wiring, shutdown, `routes.go`, `admission`, `rep_reaction`, `referral`, `inline`, `config`, чистка мёртвого кода) | `done` | 8 | 11 |
+| `07` | `internal/bot/` медиа/контент/очередь (SSRF, `/flush`, `tiktok`, `instagram`, `xpost`, `youtube`, `summarize`, `MessageThreadID`) | `done` | 10 | 8 |
+| `09` | CI/CD, Docker, backup/deploy-скрипты и синхронизация `docs/llm/*`, `README.md`, `CLAUDE.md` | `pending` | 4 | 10 |
 
 ## Детальный реестр подтверждённых багов
 
-### Задача 01 — RDD-контур и гигиена репозитория
+### Задача 01 — RDD-контур и гигиена репозитория (`done`)
 - **A01-1 [HIGH]** `.gitignore` и `.dockerignore` не исключают `/env` (рекомендованный файл секретов из `README.md`/`docker-compose.yml`), а `.dockerignore` не исключает `.omp/`.
 - **A01-2 [LOW]** Пустые локальные директории `internal/farmweb/` и `internal/gameengine/{automat,farm,prod}/` остались после отката.
 - **A01-3 [LOW]** Отсутствует RDD-каркас и `AGENTS.md` с правилами валидации и дисциплины хоста.
 
-### Задача 02 — Хранилище `bbolt` (`internal/storage/`)
+### Задача 02 — Хранилище `bbolt` (`internal/storage/`) (`done`)
 - **S1 [CRITICAL]** `migrate.go:250-299,344-373,383-399,409-440` — `Put` + `Delete` внутри активного цикла `bbolt.Cursor` пропускает ~50% ключей на материализованных страницах.
 - **S2 [HIGH]** `migrate.go:53-86`, `bolt.go:17-45` — `MigrateChatID` пропускает 11 chat-scoped бакетов (`reputation`, `dice_leaderboard`, `quiz_leaderboard`, `guess_round`, `guess_wins`, `hangman_round`, `gracekick`, `captcha`+`captcha_user_idx`, `inactivity_settings`, `professions`, `profession_stacks`, `deferred_jobs`, очистка `tiktok_videos`); `bolt.go` не создаёт `guess_round`, `guess_wins`, `hangman_round`.
 - **S3 [HIGH]** `migrate.go:130-139,180-189,262-292,421-434` — `MigrateChatID` перезаписывает уже накопленные данные в `newAbs` вместо аддитивного слияния.
@@ -29,7 +29,7 @@
 - **S5 [MEDIUM]** `deferred_repo.go:92-108,120-136` — одна битая JSON-запись в `deferred_jobs` ломает `/flush` для всех пользователей и не удаляется GC.
 - **S6 [LOW]** `migrate.go:28-31,66-77,100-101,155-156,196` — 4 счётчика `MigrationReport` не заполняются; в `migrateStats`/`migrateMembers`/`migrateChats` нет проверки `bkt == nil`.
 
-### Задача 03 — Общая инфраструктура (`internal/shared/`)
+### Задача 03 — Общая инфраструктура (`internal/shared/`) (`done`)
 - **R1 [HIGH]** `ratelimit/ratelimit.go:409-420` — гонка `tryExitIfEmpty` -> `deleteBucket` удаляет активный бакет после разблокировки `b.mu`, порождая два воркера на чат и ломая лимит 15/мин.
 - **R2 [HIGH]** `shared/admin.go:61-93` — глобальный `c.mu.Lock()` удерживается на время сетевого `GetChatAdministrators(context.Background())` без тайм-аута и без очистки устаревших записей.
 - **R3 [HIGH]** `retry/retry.go:228-267`, `tgclient/slideshow.go:157-163` — `classify` не распознаёт реальные HTTP 5xx от `telegoapi` как `kindServerError` и повторно отправляет слайдшоу после `response.Ok == true` при ошибке декодирования, а также ретраит локальные ошибки `rewind`/marshal.
@@ -39,7 +39,7 @@
 - **R7 [MEDIUM]** `shared/format.go:51-77` — `UserDisplay` и `UserDisplayFull` не деактивируют `@` в `firstName` и не экранируют/не очищают `username`.
 - **R8 [LOW]** `shared/format.go:11-14` — `FormatNumber(math.MinInt64)` уходит в бесконечную рекурсию.
 
-### Задача 05 — Домены и игры (`internal/domain/`, `internal/games/`)
+### Задача 05 — Домены и игры (`internal/domain/`, `internal/games/`) (`done`)
 - **D1 [HIGH]** `games/guess/service.go:99`, `games/hangman/service.go:105` (`cmd/bidlobot/games.go:45,49`) — гонка данных на несинхронизированном `*math/rand.Rand`.
 - **D2 [HIGH]** `domain/stats/buffer.go:196-226` — гонка чтения `*bufferEntry` в `GetMerged` после снятия `b.mu`.
 - **D3 [HIGH]** `games/quiz/store.go:42-97` (`bot/games_quiz.go:203`, `bot/games_trivia.go:58-94`) — гонка чтения `*ActiveQuiz` без блокировки + неограниченная утечка памяти нерешённых викторин + коллизия `message_id` между чатами (`battle.Registry` тоже).
@@ -48,14 +48,14 @@
 - **D6 [HIGH]** `domain/stats/buffer.go:21-24,281-282` — игнорируемая ошибка `time.LoadLocation` (nil panic) и чтение tzdata с диска на каждое сообщение.
 - **D7 [HIGH]** `domain/membership/service.go:36` — `RecordMessage` понижает статус админа/создателя/restricted до `StatusMember`.
 - **D8 [HIGH]** `domain/monthstats/buffer.go:158-174` и `domain/stats/buffer.go:108-115` — окно потери данных при чтении во время `flush` (перманентная мемоизация неполного месяца), отменённый `ctx` при финальном flush, потеря сигнала `Stop()`, неотслеживаемая горутина `SetLiveTrackStart`.
-- **D9 [MEDIUM] [RETIRED -> T06]** `domain/cleanup/cleanup.go:39-66` — мёртвый пакет `cleanup` удаляется целиком в задаче 06 по директиве владельца о вычистке мёртвого кода.
-- **D10 [MEDIUM] [RETIRED -> T06]** `domain/gracekick/gracekick.go:205,264-292` — мёртвый пакет `gracekick` удаляется целиком в задаче 06 вместе с `gracekick_repo` и `AttachDailyCleanup`.
+- **D9 [MEDIUM] [RETIRED in T06]** `domain/cleanup/cleanup.go:39-66` — мёртвый пакет `cleanup` удалён целиком в задаче 06 по директиве владельца о вычистке мёртвого кода.
+- **D10 [MEDIUM] [RETIRED in T06]** `domain/gracekick/gracekick.go:205,264-292` — мёртвый пакет `gracekick` удалён целиком в задаче 06 вместе с `gracekick_repo` и `AttachDailyCleanup`.
 - **D11 [MEDIUM]** `domain/captcha/service.go:103-163,229-275` — повторная попытка после сбоя кика на неверном ответе, гонка `OnAnswer`/`Sweep`, отсутствие проверки `chat == nil` в `chatDefaultPerms`, не-`Seeker` `welcome.mp4`.
 - **D12 [MEDIUM]** `games/{guess,hangman,dice}` — неатомарный read-modify-write при конкурентных запросах в одном чате.
 - **D13 [MEDIUM]** `domain/summarize/prompt.go:75-111`, `buffer.go:88-100` — `questions` не учтены в бюджете токенов, таймстемпы транскрипта в UTC вместо МСК; `buffer.go` не зануляет вытесненные слоты и условие компакции `> 4*maxPerChat` недостижимо.
 - **D14 [LOW]** `referral/match.go` (`NormalizeName` fallback), `battle/battle.go:89` (байты вместо рун), `birthday/service.go:95,211,249` (часы, rollback на отменённом `ctx`, пробельное имя), `stats/service.go:43` (английский пустой ответ), `domain/reputation` (0% тестов).
 
-### Задача 06 — Ядро бота, маршрутизация, авторизация, меню и конфиг (`cmd/bidlobot/`, `internal/bot/`)
+### Задача 06 — Ядро бота, маршрутизация, авторизация, меню и конфиг (`cmd/bidlobot/`, `internal/bot/`) (`done`)
 - **B1 [CRITICAL]** `app.go:305-312,477-508`, `cmd/bidlobot/main.go:296-314` — неотслеживаемые фоновые горутины (`statsBuffer.Run`, `monthBuffer.Run`, `runDeferredGC`, `flushDeferredJobs`) и гонка `app.Run`/`app.Stop`/`limiter.Close`/`store.Close` с доступом к закрытому `bbolt`.
 - **B2 [HIGH]** `cmd/bidlobot/main.go:286` — `captcha.NewService` передан голый `tgClient.Bot()` в обход rate-limit/retry/migration.
 - **B3 [HIGH]** `internal/bot/app.go:658-671,687` — nil-pointer panic в `handleHelpSupergroup` при `msg.From == nil` и строка `"и модерация"` в `helpSupergroup`.
@@ -68,9 +68,9 @@
 - **B10 [MEDIUM]** `internal/bot/reputation.go`, `rep_reaction.go`, `referral.go`, `games_battle.go` — двойное HTML-экранирование `FirstName`, боты допускаются через `/praise @bot`, утечка `@` пингов в `/battle` и `/refs`, фиксированный массив `[10]string` в `HandleRepTop`.
 - **B11 [MEDIUM]** `internal/bot/captcha.go:36-45,67-76` — обход капчи через `restricted(is_member=false)` и неотвеченный `AnswerCallbackQuery` на битый `cap:`.
 - **B12 [MEDIUM]** `internal/bot/predicates.go:58-76`, `cooldown.go:88-90`, `games_dice.go:75-78`, `setup.go:22-23`, `text/messages.go:19-22` — `textCommandPredicate` перехватывает команды чужих ботов и чувствителен к регистру; `gateMsg` пропускает `msg.From == nil`; `time.Unix(0,0).IsZero()` мёртвая ветка; английские описания `rep`/`reptop`; мёртвые константы `ErrSummarize*`.
-- **B13 [MEDIUM]** `cmd/bidlobot/config.go:88-96,135-157,196-198` — тихий fallback `envInt`/`envBool`, мёртвые поля/парсинг `CLEANUP_*` (удаляются вместе с `cleanup`/`gracekick`) и пропуск пустых `PI_BINARY`/`PI_MODEL`.
+- **B13 [MEDIUM]** `cmd/bidlobot/config.go:88-96,135-157,196-198` — тихий fallback `envInt`/`envBool`, мёртвые поля/парсинг `CLEANUP_*` (удалены вместе с `cleanup`/`gracekick` в T06) и пропуск пустых `PI_BINARY`/`PI_MODEL`.
 
-### Задача 07 — Медиа-пайплайны, SSRF, `/flush` и темы (`internal/bot/`)
+### Задача 07 — Медиа-пайплайны, SSRF, `/flush` и темы (`internal/bot/`) (`done`)
 - **M1 [CRITICAL]** `tiktok_source.go`, `tiktok_comment.go`, `tiktok_repost.go`, `tiktok_audio.go`, `xpost.go` — сквозной SSRF и обход allowlist через редиректы, отсутствие фильтрации приватных/loopback/link-local IP и непроверенные `play`/`final` URL.
 - **M2 [HIGH]** `deferred.go:29-132` — параллельный `/flush` дублирует задачи; `retrySummarize` паникует при `nil`, обходит `IsAdmin`, `TryAcquire`, `GlobalAllow()`, `igSlot`, зацикливается на `ErrNoMessages`/4xx, игнорирует ошибку `Delete` и ломает арифметику при неизвестном типе.
 - **M3 [HIGH]** `tiktok_repost.go:182-226` — неограниченный запуск горутин/`yt-dlp` (OOM-DoS в контейнере 256 МБ).
@@ -83,7 +83,7 @@
 - **M10 [HIGH]** `tiktok_repost.go:365`, `instagram_repost.go:341`, `tiktok_source.go:132,165`, `summarize.go:148` — неверная классификация `>50 MiB` / `ErrNoMessages` / `context.Canceled` / битого JSON как временных ошибок.
 - **M11 [MEDIUM]** `repost_common.go:136-214,278-319`, `tiktok_comment.go:147-154,743-761`, `instagram_repost.go:293`, `routes.go:104-116` — грязный `workDir` между попытками `ytDlpRetry`, `time.Sleep` без `ctx`, отсутствие проверки `sent == nil || sent.MessageID <= 0`, `tikwmPace` без `ctx` и сканирование комментариев без дедлайна, потеря `msg.Text` в Instagram, конфликт нескольких контент-middleware на одном сообщении.
 
-### Задача 09 — CI/CD, деплой, бэкапы и синхронизация документации
+### Задача 09 — CI/CD, деплой, бэкапы и синхронизация документации (`pending`)
 - **O1 [HIGH]** `.github/workflows/ci.yml:67` (непиненный `actions/checkout@v4`, лишний `fetch-depth: 0`, нет `gofmt`/`validate.sh`) и `publish.yml` (нет `concurrency`, нет `-race`, избыточный `packages: write`, хрупкий `sed`).
 - **O2 [HIGH]** `deploy/backup.sh` (нет `trap` перезапуска бота, нет `flock`, небезопасная ротация на пробелах, нет `sync`) и мёртвый дубль `scripts/backup.sh` (удаляется в T09).
 - **O3 [MEDIUM]** `Dockerfile` (`ARG YT_DLP_SHA256`, лишние `git`/`backups`, устаревшие комментарии), `deploy/env.example` и `.env.example` (пропущенные переменные, удаление `CLEANUP_*`), мёртвые VM100-скрипты `.omp/skills/bidlobot-deploy/scripts/{deploy,status}.sh` (удаляются в T09, правка `deepseek.com/default/key` сохраняется в `docs/llm/70_deployment.md`).

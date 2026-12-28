@@ -126,3 +126,20 @@ func TestAdminCache_DeduplicatesConcurrentFetchesAndSetsDeadline(t *testing.T) {
 		t.Fatal("expected GetChatAdministrators context to carry a deadline")
 	}
 }
+
+func BenchmarkAdminCacheIsAdminHit(b *testing.B) {
+	api := &dedupAdminAPI{release: make(chan struct{})}
+	close(api.release)
+	cache := shared.NewAdminCache(api, 999, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if _, err := cache.IsAdmin(555, 7); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		ok, err := cache.IsAdmin(555, 7)
+		if err != nil || !ok {
+			b.Fatalf("IsAdmin = %v, %v", ok, err)
+		}
+	}
+}

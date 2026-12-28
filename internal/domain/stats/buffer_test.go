@@ -373,3 +373,13 @@ func TestServiceChatOverviewEmptyRussian(t *testing.T) {
 		t.Fatalf("empty ChatOverview must be localized to Russian, got %q", out)
 	}
 }
+
+func BenchmarkStatsBufferIncrement(b *testing.B) {
+	buf := NewBuffer(newMockStore(), testLogger())
+	ts := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		buf.Increment(int64(i%100), 100, ts)
+	}
+}

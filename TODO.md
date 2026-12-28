@@ -14,7 +14,7 @@
 - [x] 05 Fix domain and games concurrency, injection, subprocess and logic bugs -- `tasks/05-domain-games-fixes.md` -- G4 -> G5 -- `scenarios/04-domain-games.feature` (bad paths: rand/buffer/quiz races, `/stats month` HTML injection & DB spam, `pi_runner` hang & secret env leak, admin status downgrade)
 - [x] 06 Fix bot core routing, shutdown, auth, menus and config validation -- `tasks/06-bot-core-auth-fixes.md` -- G5 -> G6 -- `scenarios/05-bot-core-auth.feature` (bad paths: shutdown use-after-close, `HealthServer.Stop` deadlock, nil-From panic, games bypassing middleware, group-upgrade admission bypass, reaction duplicate rep)
 - [x] 07 Fix media pipelines SSRF, flush, concurrency, thread IDs and limits -- `tasks/07-media-pipelines-fixes.md` -- G6 -> G7 -- `scenarios/06-media-pipelines.feature` (bad paths: SSRF redirect to private IP, concurrent `/flush` & auth bypass, OOM TikTok flood, FD leak, lost topic, UTF-16 overflow)
-- [ ] 08 RETRO Wave 2 security, race and profiling audit -- `tasks/08-retro-wave2.md` -- G7 -> G8 -- `scenarios/05-bot-core-auth.feature` (bad paths: any race, security gap or hot-path regression blocks Wave 3)
+- [x] 08 RETRO Wave 2 security, race and profiling audit -- `tasks/08-retro-wave2.md` -- G7 -> G8 -- `scenarios/05-bot-core-auth.feature` (bad paths: any race, security gap or hot-path regression blocks Wave 3)
 
 ## Wave 3 — CI/CD, Deployment, Docs Sync & Final Release
 

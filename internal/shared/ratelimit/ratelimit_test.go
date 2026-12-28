@@ -372,3 +372,20 @@ func TestIdleExitRaceDoesNotBypassRateLimit(t *testing.T) {
 		t.Fatalf("rate limit bypassed during idle-exit race: elapsed=%s < min=%s", elapsed, minExpected)
 	}
 }
+
+func BenchmarkRateLimiterWaitFastPath(b *testing.B) {
+	l := ratelimit.New(ratelimit.Config{
+		Rate:          time.Nanosecond,
+		QueueCapacity: 64,
+		Logger:        slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	defer l.Close()
+	ctx := context.Background()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := l.Wait(ctx, 42); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
