@@ -295,7 +295,7 @@ func TestBuildXPostCaption(t *testing.T) {
 
 	t.Run("basic layout", func(t *testing.T) {
 		got := buildXPostCaption("alice", "", "Alice", "alice", "Hello world", canonical, telegoCaptionLimit)
-		want := "👤 alice\n\nAlice (@alice)\nHello world\n\n" + canonical
+		want := "👤 alice\n\nAlice (@\u2060alice)\nHello world\n\n" + canonical
 		if got != want {
 			t.Fatalf("caption = %q, want %q", got, want)
 		}
@@ -303,7 +303,7 @@ func TestBuildXPostCaption(t *testing.T) {
 
 	t.Run("user text preserved", func(t *testing.T) {
 		got := buildXPostCaption("alice", "look at this", "Alice", "alice", "Hello world", canonical, telegoCaptionLimit)
-		want := "👤 alice\nlook at this\n\nAlice (@alice)\nHello world\n\n" + canonical
+		want := "👤 alice\nlook at this\n\nAlice (@\u2060alice)\nHello world\n\n" + canonical
 		if got != want {
 			t.Fatalf("caption = %q, want %q", got, want)
 		}
@@ -323,7 +323,7 @@ func TestBuildXPostCaption(t *testing.T) {
 		if utf16Len(got) > 120 {
 			t.Fatalf("caption length = %d, want <= 120", utf16Len(got))
 		}
-		if !strings.HasSuffix(got, canonical) || !strings.Contains(got, "Alice (@alice)") || !strings.Contains(got, "...") {
+		if !strings.HasSuffix(got, canonical) || !strings.Contains(got, "Alice (@\u2060alice)") || !strings.Contains(got, "...") {
 			t.Fatalf("caption = %q", got)
 		}
 	})
@@ -392,8 +392,8 @@ func TestProcessXPostVideoRepostDeletesOriginal(t *testing.T) {
 	snd := &recYTSender{}
 	owners := &recOwners{}
 	msg := ytTestMessage("https://x.com/alice/status/123456")
-	// The link was posted into a forum topic, but the repost is sent
-	// without message_thread_id, so it lands in the General topic.
+	// The link was posted into a forum topic; the repost must preserve
+	// message_thread_id so it stays in topic 17.
 	msg.MessageThreadID = 17
 	processXPost(context.Background(), snd, discardLogger(), client, api.URL, nil, owners, msg, msg.Text)
 
@@ -404,10 +404,13 @@ func TestProcessXPostVideoRepostDeletesOriginal(t *testing.T) {
 	if video.ChatID.ID != msg.Chat.ID {
 		t.Fatalf("video chat = %d, want %d", video.ChatID.ID, msg.Chat.ID)
 	}
+	if video.MessageThreadID != 17 {
+		t.Fatalf("video thread = %d, want 17", video.MessageThreadID)
+	}
 	if filepath.Base(video.Video.File.Name()) != "x-video-1.mp4" {
 		t.Fatalf("video file = %q", filepath.Base(video.Video.File.Name()))
 	}
-	for _, want := range []string{"👤 alice", "Alice (@alice)", "Hello world", "https://x.com/alice/status/123456"} {
+	for _, want := range []string{"👤 alice", "Alice (@\u2060alice)", "Hello world", "https://x.com/alice/status/123456"} {
 		if !strings.Contains(video.Caption, want) {
 			t.Fatalf("caption %q missing %q", video.Caption, want)
 		}
@@ -420,10 +423,9 @@ func TestProcessXPostVideoRepostDeletesOriginal(t *testing.T) {
 	if calls := owners.recorded(); len(calls) != 1 || calls[0] != fmt.Sprintf("%d:1002:%d", msg.Chat.ID, msg.From.ID) {
 		t.Fatalf("owner calls = %v", calls)
 	}
-	// Regression: the recorded topic is the one the sent message landed
-	// in (General, 0), never the source message's topic.
-	if records := owners.records(); len(records) != 1 || records[0].ThreadID != 0 {
-		t.Fatalf("owner topic = %+v, want 0 (the repost carries no thread)", records)
+	// The recorded topic matches the forum topic the repost landed in.
+	if records := owners.records(); len(records) != 1 || records[0].ThreadID != 17 {
+		t.Fatalf("owner topic = %+v, want 17", records)
 	}
 	if records := owners.records(); len(records) != 1 || records[0].Text != "Hello world" {
 		t.Fatalf("owner quote = %+v, want the tweet text", records)

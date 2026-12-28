@@ -73,7 +73,9 @@ type tiktokMediaResponse struct {
 // row. The pacer spaces the call against the comment fetcher so the
 // shared free-tier budget is never exceeded.
 func fetchTikTokMedia(ctx context.Context, client *http.Client, rawURL string) (tiktokMediaResponse, error) {
-	tikwmPace()
+	if err := tikwmPace(ctx); err != nil {
+		return tiktokMediaResponse{}, err
+	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
 		tikwmAPIHost+tikwmPathVideo+"?url="+url.QueryEscape(ensureScheme(rawURL)), nil)
@@ -129,8 +131,12 @@ func downloadFromMirror(ctx context.Context, client *http.Client, rawURL, workDi
 	if media.Data.Play == "" {
 		return tiktokPost{}, errors.New("tikwm: no play url")
 	}
+	playURL, err := url.Parse(media.Data.Play)
+	if err != nil || (playURL.Scheme != "http" && playURL.Scheme != "https") || playURL.Host == "" || playURL.User != nil {
+		return tiktokPost{}, errors.New("tikwm: invalid play url")
+	}
 	if media.Data.Size > maxVideoSize {
-		return tiktokPost{}, fmt.Errorf("tikwm: reported %d bytes exceeds the %d byte cap", media.Data.Size, maxVideoSize)
+		return tiktokPost{}, fmt.Errorf("tikwm: %w (reported %d bytes)", errVideoTooLarge, media.Data.Size)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, media.Data.Play, nil)
@@ -162,7 +168,7 @@ func downloadFromMirror(ctx context.Context, client *http.Client, rawURL, workDi
 		if closeErr != nil {
 			return tiktokPost{}, fmt.Errorf("closing %s: %w", path, closeErr)
 		}
-		return tiktokPost{}, fmt.Errorf("tiktok: video too large (%d bytes)", written)
+		return tiktokPost{}, fmt.Errorf("tiktok: %w (%d bytes)", errVideoTooLarge, written)
 	}
 	post.VideoPath = path
 	return post, nil

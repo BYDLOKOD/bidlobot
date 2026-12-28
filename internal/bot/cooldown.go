@@ -110,6 +110,7 @@ func (a *App) gateMsg(key string, every time.Duration, h func(*th.Context, teleg
 		if notify && a.sender != nil {
 			_, _ = a.sender.SendMessage(ctx.Context(), &telego.SendMessageParams{
 				ChatID:          telego.ChatID{ID: msg.Chat.ID},
+				MessageThreadID: msg.MessageThreadID,
 				Text:            publicPureFailure(),
 				ReplyParameters: &telego.ReplyParameters{MessageID: msg.GetMessageID()},
 			})

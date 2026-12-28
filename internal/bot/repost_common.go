@@ -11,20 +11,27 @@ package bot
 // stay in the service files.
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"html"
 	"log/slog"
+	"net"
+	"net/http"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/mymmrac/telego"
 	"github.com/mymmrac/telego/telegoapi"
+	th "github.com/mymmrac/telego/telegohandler"
 
 	"github.com/veschin/bidlobot/internal/shared"
 	"github.com/veschin/bidlobot/internal/storage"
@@ -67,6 +74,157 @@ type DeferredQueuer interface {
 // anonymous client. Both reposters decline it instead of queueing a job
 // no retry can complete.
 var errNoVideo = errors.New("no video stream in this post")
+
+// errVideoTooLarge marks a video whose size exceeds Telegram's 50 MiB bot
+// upload limit. No retry can shrink the file, so callers drop/decline it.
+var errVideoTooLarge = errors.New("video too large (exceeds Telegram upload limit)")
+
+// --- SSRF-safe outbound HTTP client --------------------------------------
+
+var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
+
+// isDisallowedIP reports whether addr must never be contacted by outbound
+// media fetchers (loopback, RFC1918/ULA private, link-local/metadata,
+// CGNAT, multicast, unspecified, or non-global-unicast).
+func isDisallowedIP(addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return true
+	}
+	addr = addr.Unmap()
+	if !addr.IsGlobalUnicast() || addr.IsPrivate() || addr.IsLoopback() ||
+		addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() ||
+		addr.IsMulticast() || addr.IsUnspecified() || addr.IsInterfaceLocalMulticast() {
+		return true
+	}
+	if cgnatPrefix.Contains(addr) {
+		return true
+	}
+	return false
+}
+
+// safeDialContext resolves host via DNS, verifies every returned address is
+// a public unicast IP, and dials the validated IP literal directly (eliminating
+// DNS-rebinding TOCTOU between validation and connect).
+func safeDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, fmt.Errorf("ssrf: invalid dial address %q: %w", addr, err)
+	}
+	if ip, parseErr := netip.ParseAddr(host); parseErr == nil {
+		if isDisallowedIP(ip) {
+			return nil, fmt.Errorf("ssrf: disallowed IP %s", ip)
+		}
+		d := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
+		return d.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
+	}
+	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	if err != nil {
+		return nil, err
+	}
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("ssrf: host %q resolved to no addresses", host)
+	}
+	for _, ip := range ips {
+		if isDisallowedIP(ip) {
+			return nil, fmt.Errorf("ssrf: host %q resolved to disallowed IP %s", host, ip)
+		}
+	}
+	d := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
+	var lastErr error
+	for _, ip := range ips {
+		conn, dialErr := d.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
+		if dialErr == nil {
+			return conn, nil
+		}
+		lastErr = dialErr
+	}
+	return nil, lastErr
+}
+
+type safeRoundTripper struct {
+	base        http.RoundTripper
+	hostAllowed func(host string) bool
+}
+
+func (s *safeRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req == nil || req.URL == nil {
+		return nil, errors.New("ssrf: nil request URL")
+	}
+	if !strings.EqualFold(req.URL.Scheme, "https") {
+		return nil, fmt.Errorf("ssrf: non-https scheme %q rejected", req.URL.Scheme)
+	}
+	if req.URL.User != nil {
+		return nil, errors.New("ssrf: userinfo in URL rejected")
+	}
+	host := strings.ToLower(req.URL.Hostname())
+	if host == "" {
+		return nil, errors.New("ssrf: empty host rejected")
+	}
+	if ip, err := netip.ParseAddr(host); err == nil && isDisallowedIP(ip) {
+		return nil, fmt.Errorf("ssrf: disallowed literal IP %s", ip)
+	}
+	if s.hostAllowed != nil && !s.hostAllowed(host) {
+		return nil, fmt.Errorf("ssrf: host %q not in allowlist", host)
+	}
+	return s.base.RoundTrip(req)
+}
+
+// newSafeHTTPClient builds an outbound HTTP client that enforces HTTPS-only,
+// rejects URL userinfo, blocks private/loopback/link-local/CGNAT IPs at dial
+// time, optionally enforces a host allowlist on initial and redirected hops,
+// and caps redirect depth at 10.
+func newSafeHTTPClient(timeout time.Duration, hostAllowed func(host string) bool) *http.Client {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.Proxy = nil
+	tr.DialContext = safeDialContext
+	return &http.Client{
+		Timeout: timeout,
+		Transport: &safeRoundTripper{
+			base:        tr,
+			hostAllowed: hostAllowed,
+		},
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("ssrf: stopped after 10 redirects")
+			}
+			if !strings.EqualFold(req.URL.Scheme, "https") || req.URL.User != nil {
+				return errors.New("ssrf: unsafe redirect target")
+			}
+			if hostAllowed != nil && !hostAllowed(strings.ToLower(req.URL.Hostname())) {
+				return fmt.Errorf("ssrf: redirect host %q not in allowlist", req.URL.Hostname())
+			}
+			return nil
+		},
+	}
+}
+
+// --- Multi-platform content-claim guard ----------------------------------
+
+type contentClaimKey struct{}
+
+// contentClaimMiddleware attaches a per-update atomic claim flag so that
+// when a single message contains links from multiple platforms (e.g. YouTube
+// + TikTok + X), only the first matching content middleware claims and
+// deletes+reposts it.
+func contentClaimMiddleware() th.Handler {
+	return func(ctx *th.Context, update telego.Update) error {
+		return ctx.WithValue(contentClaimKey{}, &atomic.Bool{}).Next(update)
+	}
+}
+
+// claimContent atomically claims the current update for delete+repost.
+// Returns true if this middleware won the claim (or when no claim flag was
+// installed, e.g. in standalone middleware unit tests).
+func claimContent(ctx *th.Context) bool {
+	if ctx == nil {
+		return true
+	}
+	flag, ok := ctx.Value(contentClaimKey{}).(*atomic.Bool)
+	if !ok || flag == nil {
+		return true
+	}
+	return flag.CompareAndSwap(false, true)
+}
 
 // --- Sender gate ---------------------------------------------------------
 
@@ -132,30 +290,128 @@ func hostAllowed(host string, strip []string, allow map[string]struct{}) bool {
 }
 
 // fileFromWorkDir returns the media file a successful yt-dlp run wrote
-// into workDir. Callers clean up anything left behind with os.Remove.
+// into workDir, preferring video.* over auxiliary files. Callers clean up
+// anything left behind with os.Remove.
 func fileFromWorkDir(workDir string) (string, error) {
 	entries, err := os.ReadDir(workDir)
 	if err != nil {
 		return "", fmt.Errorf("reading work dir: %w", err)
 	}
+	fallback := ""
 	for _, e := range entries {
-		if !e.IsDir() {
-			return filepath.Join(workDir, e.Name()), nil
+		if e.IsDir() {
+			continue
 		}
+		name := e.Name()
+		if strings.HasPrefix(name, "video.") && !strings.HasSuffix(name, ".part") && !strings.HasSuffix(name, ".ytdl") {
+			return filepath.Join(workDir, name), nil
+		}
+		if fallback == "" {
+			fallback = filepath.Join(workDir, name)
+		}
+	}
+	if fallback != "" {
+		return fallback, nil
 	}
 	return "", fmt.Errorf("yt-dlp succeeded but no file found in %s", workDir)
 }
 
+// cleanAttemptArtifacts removes partial download artifacts left by a failed
+// yt-dlp attempt before the next retry runs.
+func cleanAttemptArtifacts(workDir string) {
+	entries, err := os.ReadDir(workDir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if strings.HasPrefix(name, "video.") || strings.HasSuffix(name, ".part") || strings.HasSuffix(name, ".ytdl") {
+			_ = os.Remove(filepath.Join(workDir, name))
+		}
+	}
+}
+
+// plainUserDisplay formats an inert, unescaped display name (no HTML
+// escaping, no leading '@', embedded '@' defused). Used by plain-text
+// senders (XPost) and callers that pass the name into an HTML-escaping
+// formatter so '&' / '<' / '>' are never double-escaped.
+func plainUserDisplay(username, firstName string) string {
+	if u := strings.TrimPrefix(strings.TrimSpace(username), "@"); u != "" {
+		return shared.DefuseMentions(u)
+	}
+	if fn := strings.TrimSpace(firstName); fn != "" {
+		return shared.DefuseMentions(fn)
+	}
+	return "участник"
+}
+
+// truncateHTMLPlain truncates plain text on a rune boundary so that
+// html.EscapeString(result) fits within maxUTF16 UTF-16 code units, never
+// splitting an HTML entity or tag. Appends "..." when truncated.
+func truncateHTMLPlain(plain string, maxUTF16 int) string {
+	if maxUTF16 <= 0 || plain == "" {
+		return ""
+	}
+	if utf16Len(html.EscapeString(plain)) <= maxUTF16 {
+		return plain
+	}
+	if maxUTF16 <= 3 {
+		return strings.Repeat(".", maxUTF16)
+	}
+	budget := maxUTF16 - 3
+	used := 0
+	for i, r := range plain {
+		w := utf16Len(html.EscapeString(string(r)))
+		if used+w > budget {
+			return strings.TrimRight(plain[:i], " \t\n\r") + "..."
+		}
+		used += w
+	}
+	return plain
+}
+
 // repostCaption builds the HTML caption of a reposted video: attribution
 // header (display name only, never an @ or a user link) plus the original
-// caption if any.
+// caption if any, defused against @mentions and capped at Telegram's 1024
+// UTF-16 caption limit without breaking HTML tags or entities.
 func repostCaption(username, firstName, rawCaption string) string {
 	display := shared.UserDisplay(username, firstName)
-	caption := strings.Replace(msgRepostHeader, "%s", display, 1)
-	if rawCaption != "" {
-		caption += "\n" + html.EscapeString(rawCaption)
+	header := strings.Replace(msgRepostHeader, "%s", display, 1)
+	if rawCaption == "" {
+		return header
 	}
-	return caption
+	rem := telegoCaptionLimit - utf16Len(header) - 1
+	if rem <= 0 {
+		return header
+	}
+	defused := shared.DefuseMentions(rawCaption)
+	trimmed := truncateHTMLPlain(defused, rem)
+	if trimmed == "" {
+		return header
+	}
+	return header + "\n" + html.EscapeString(trimmed)
+}
+
+// limitedBuffer captures at most max bytes of subprocess output so a noisy
+// yt-dlp run can never cause unbounded memory growth.
+type limitedBuffer struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (l *limitedBuffer) Write(p []byte) (int, error) {
+	rem := l.max - l.buf.Len()
+	if rem > 0 {
+		if len(p) > rem {
+			l.buf.Write(p[:rem])
+		} else {
+			l.buf.Write(p)
+		}
+	}
+	return len(p), nil
 }
 
 // --- yt-dlp --------------------------------------------------------------
@@ -173,23 +429,30 @@ type ytDlpRun struct {
 }
 
 // ytDlpRetry runs yt-dlp up to downloadAttempts times, each attempt under
-// its own deadline. A permanent "no video" answer (errNoVideo) stops the
-// ladder: the remaining attempts cannot change it.
+// its own deadline, cleaning partial download artifacts between failed
+// attempts. A permanent "no video" answer (errNoVideo) or context
+// cancellation stops the ladder.
 func ytDlpRetry(ctx context.Context, rawURL, workDir string, run ytDlpRun) (string, error) {
 	dlURL := ensureScheme(rawURL)
 
 	var lastErr error
 	for attempt := 1; attempt <= downloadAttempts; attempt++ {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
 		path, err := ytDlpAttempt(ctx, dlURL, workDir, run)
 		if err == nil {
 			return path, nil
 		}
+		cleanAttemptArtifacts(workDir)
 		if errors.Is(err, errNoVideo) {
 			return "", err
 		}
 		lastErr = fmt.Errorf("yt-dlp attempt %d: %w", attempt, err)
 		if attempt < downloadAttempts {
-			time.Sleep(2 * time.Second)
+			if !waitContext(ctx, 2*time.Second) {
+				return "", ctx.Err()
+			}
 		}
 	}
 	return "", lastErr
@@ -203,15 +466,28 @@ func ytDlpAttempt(ctx context.Context, dlURL, workDir string, run ytDlpRun) (str
 
 	args := append(append([]string{}, run.args...),
 		"--no-playlist",
-		"-o", workDir+"/video.%(ext)s",
+		"-o", filepath.Join(workDir, "video.%(ext)s"),
+		"--",
 		dlURL,
 	)
 	cmd := exec.CommandContext(dlCtx, ytDlpBinary, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process != nil {
+			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
+		return nil
+	}
+	cmd.WaitDelay = time.Second
+	out := &limitedBuffer{max: 64 << 10}
+	cmd.Stdout = out
+	cmd.Stderr = out
 
-	output, err := cmd.CombinedOutput()
+	err := cmd.Run()
 	if err == nil {
 		return fileFromWorkDir(workDir)
 	}
+	output := out.buf.Bytes()
 	if run.classify != nil {
 		if cerr := run.classify(output); cerr != nil {
 			return "", cerr
@@ -226,6 +502,31 @@ func ytDlpAttempt(ctx context.Context, dlURL, workDir string, run ytDlpRun) (str
 func isAPIPermanent(err error) bool {
 	var apiErr *telegoapi.Error
 	return errors.As(err, &apiErr) && apiErr.ErrorCode < 500 && apiErr.ErrorCode != 429
+}
+
+// confirmSentMessage verifies Telegram returned a real message with a
+// positive MessageID before callers delete the user's original message.
+func confirmSentMessage(m *telego.Message) ([]sentMessage, error) {
+	if m == nil || m.MessageID <= 0 {
+		return nil, errors.New("repost returned no confirmed message ID")
+	}
+	return []sentMessage{sentMessageOf(m)}, nil
+}
+
+// confirmSentMessages verifies Telegram returned at least one album item
+// and every item carries a positive MessageID before deleting the original.
+func confirmSentMessages(ms []telego.Message) ([]sentMessage, error) {
+	if len(ms) == 0 {
+		return nil, errors.New("repost album returned no confirmed messages")
+	}
+	out := make([]sentMessage, 0, len(ms))
+	for i := range ms {
+		if ms[i].MessageID <= 0 {
+			return nil, errors.New("repost album returned non-positive message ID")
+		}
+		out = append(out, sentMessageOf(&ms[i]))
+	}
+	return out, nil
 }
 
 // --- Repost tail ---------------------------------------------------------
@@ -254,7 +555,7 @@ func repostVideoTail(
 	owners ownerRecorder,
 	owner *telego.User,
 	chatID int64,
-	msgID int,
+	msgID, threadID int,
 	videoPath, caption, tag string,
 ) (*telego.Message, repostOutcome, error) {
 	fi, err := os.Stat(videoPath)
@@ -264,7 +565,7 @@ func repostVideoTail(
 	}
 	if fi.Size() > maxVideoSize {
 		log.Info(tag+": video too large", "chat_id", chatID, "size", fi.Size())
-		return nil, repostPermanent, fmt.Errorf("too large (%d bytes)", fi.Size())
+		return nil, repostPermanent, fmt.Errorf("%w (%d bytes)", errVideoTooLarge, fi.Size())
 	}
 
 	file, err := os.Open(videoPath)
@@ -276,10 +577,11 @@ func repostVideoTail(
 
 	// Repost first, delete after: a failed upload leaves the original.
 	sent, sendErr := snd.SendVideo(ctx, &telego.SendVideoParams{
-		ChatID:    telego.ChatID{ID: chatID},
-		Video:     telego.InputFile{File: file},
-		Caption:   caption,
-		ParseMode: telego.ModeHTML,
+		ChatID:          telego.ChatID{ID: chatID},
+		MessageThreadID: threadID,
+		Video:           telego.InputFile{File: file},
+		Caption:         caption,
+		ParseMode:       telego.ModeHTML,
 	})
 	if sendErr != nil {
 		// Permanent = Telegram answered 4xx (bad file, chat forbidden,
@@ -294,6 +596,11 @@ func repostVideoTail(
 		log.Warn(tag+": repost failed transiently, queuing",
 			"chat_id", chatID, "error", sendErr)
 		return nil, repostTransient, sendErr
+	}
+	if sent == nil || sent.MessageID <= 0 {
+		log.Warn(tag+": repost returned no confirmed message ID; leaving original intact",
+			"chat_id", chatID)
+		return nil, repostTransient, errors.New("repost returned no confirmed message ID")
 	}
 
 	if owners != nil && owner != nil {
@@ -339,7 +646,7 @@ func enqueueRepostOrFail(
 ) {
 	if queue != nil {
 		caption := msg.Caption
-		if jobType == storage.DeferredTikTok && caption == "" {
+		if caption == "" {
 			caption = msg.Text
 		}
 		payload, _ := json.Marshal(storage.RepostPayload{
@@ -366,7 +673,7 @@ func enqueueRepostOrFail(
 			return
 		}
 	}
-	sendDecline(ctx, snd, log, msg.Chat.ID, msg.GetMessageID(),
+	sendDecline(ctx, snd, log, msg.Chat.ID, msg.GetMessageID(), msg.MessageThreadID,
 		publicPureFailure(), jobType+": decline note send failed")
 }
 
@@ -377,13 +684,14 @@ func sendDecline(
 	snd youtubeMediaSender,
 	log *slog.Logger,
 	chatID int64,
-	msgID int,
+	msgID, threadID int,
 	note string,
 	failureEvent string,
 ) {
 	_, err := snd.SendMessage(ctx, &telego.SendMessageParams{
-		ChatID: telego.ChatID{ID: chatID},
-		Text:   note,
+		ChatID:          telego.ChatID{ID: chatID},
+		MessageThreadID: threadID,
+		Text:            note,
 		ReplyParameters: &telego.ReplyParameters{
 			MessageID: msgID,
 		},

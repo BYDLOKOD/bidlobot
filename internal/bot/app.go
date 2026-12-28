@@ -95,6 +95,8 @@ type App struct {
 	// summarize retries). nil (default) means failures get a decline
 	// reply instead of being queued.
 	deferredQ DeferredQueuer
+	flushMu   sync.Mutex
+	flushing  map[int64]struct{}
 	// tiktokVideos records the bot's TikTok reposts per (chat, video) so
 	// a comment quote can reply to a video already in the chat. nil
 	// (default) means quotes always stand alone and reposts are not
@@ -603,11 +605,37 @@ func (a *App) handleHelpDM(_ *th.Context, msg telego.Message) error {
 // private chat with the bot, so a long list never spams the group. If the
 // DM cannot be delivered (user has not started the bot), it falls back to
 // a short group reply instead of leaving the user in silence.
+func (a *App) tryStartFlush(userID int64) bool {
+	a.flushMu.Lock()
+	defer a.flushMu.Unlock()
+	if a.flushing == nil {
+		a.flushing = make(map[int64]struct{})
+	}
+	if _, busy := a.flushing[userID]; busy {
+		return false
+	}
+	a.flushing[userID] = struct{}{}
+	return true
+}
+
+func (a *App) finishFlush(userID int64) {
+	a.flushMu.Lock()
+	delete(a.flushing, userID)
+	a.flushMu.Unlock()
+}
+
+func (a *App) isStopped() bool {
+	a.handlerMu.Lock()
+	defer a.handlerMu.Unlock()
+	return a.stopped
+}
+
 func (a *App) handleHelpSupergroup(_ *th.Context, msg telego.Message) error {
 	if msg.From == nil {
 		_, err := a.sender.SendMessage(context.Background(), &telego.SendMessageParams{
-			ChatID: telego.ChatID{ID: msg.Chat.ID},
-			Text:   helpSupergroup,
+			ChatID:          telego.ChatID{ID: msg.Chat.ID},
+			MessageThreadID: msg.MessageThreadID,
+			Text:            helpSupergroup,
 		})
 		return err
 	}
@@ -620,8 +648,9 @@ func (a *App) handleHelpSupergroup(_ *th.Context, msg telego.Message) error {
 	if err != nil {
 		a.log.Warn("help DM failed, falling back to group", "user_id", msg.From.ID, "error", err)
 		_, err = a.sender.SendMessage(context.Background(), &telego.SendMessageParams{
-			ChatID: telego.ChatID{ID: msg.Chat.ID},
-			Text:   helpSupergroup,
+			ChatID:          telego.ChatID{ID: msg.Chat.ID},
+			MessageThreadID: msg.MessageThreadID,
+			Text:            helpSupergroup,
 		})
 	}
 	return err
@@ -634,6 +663,7 @@ func (a *App) handleHelpSupergroup(_ *th.Context, msg telego.Message) error {
 func (a *App) replySummarize(msg *telego.Message, reply string) error {
 	_, err := a.sender.SendMessage(context.Background(), &telego.SendMessageParams{
 		ChatID:          telego.ChatID{ID: msg.Chat.ID},
+		MessageThreadID: msg.MessageThreadID,
 		Text:            reply,
 		ReplyParameters: &telego.ReplyParameters{MessageID: msg.MessageID},
 	})

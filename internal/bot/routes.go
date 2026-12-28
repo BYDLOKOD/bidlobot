@@ -94,6 +94,11 @@ func registerRoutes(
 	if a.summarize != nil {
 		sgGroup.Use(summarizeRecorder(a.summarize))
 	}
+	// Per-update claim flag: when one message contains links from multiple
+	// platforms (YouTube/TikTok/Instagram/X), only the first matching
+	// content middleware claims and deletes+reposts it.
+	sgGroup.Use(contentClaimMiddleware())
+
 	// Runs after the passive observers (membership/stats see the original
 	// human message); it deletes+reposts a YouTube link carrying the si=
 	// share-tracking param. nil-tolerant against a minimal test App.

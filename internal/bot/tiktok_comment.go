@@ -122,9 +122,14 @@ const (
 // rejects 1.1s gaps). A variable so tests can shrink it.
 var tikwmMinInterval = 1500 * time.Millisecond
 
-// tiktokCommentHTTPClient is the shared client for tikwm and image-CDN
-// requests.
-var tiktokCommentHTTPClient = &http.Client{Timeout: 30 * time.Second}
+// tiktokCommentHTTPClient is the shared SSRF-hardened client for tikwm
+// and image/video-CDN requests.
+var tiktokCommentHTTPClient = newSafeHTTPClient(30*time.Second, nil)
+
+// tiktokShortlinkHTTPClient resolves TikTok short links (vm./vt.) while
+// restricting every hop (initial + redirects) to allowlisted TikTok hosts
+// and public unicast IPs so a redirect cannot reach off-TikTok hosts.
+var tiktokShortlinkHTTPClient = newSafeHTTPClient(30*time.Second, isTikTokHost)
 
 // errTikTokCommentNotFound reports that the comment_id was not present in
 // the scanned pages (deep-buried comment or a reply permalink).
@@ -143,14 +148,33 @@ var (
 )
 
 // tikwmPace serializes and spaces tikwm requests so the bot stays inside
-// the free-tier rate limit even with concurrent comment quotes.
-func tikwmPace() {
-	tikwmMu.Lock()
-	defer tikwmMu.Unlock()
-	if wait := tikwmLast.Add(tikwmMinInterval).Sub(time.Now()); wait > 0 {
-		time.Sleep(wait)
+// the free-tier rate limit even with concurrent comment quotes, while
+// honoring ctx cancellation without holding the lock across sleeps.
+func tikwmPace(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	tikwmLast = time.Now()
+	tikwmMu.Lock()
+	now := time.Now()
+	slot := now
+	if next := tikwmLast.Add(tikwmMinInterval); next.After(slot) {
+		slot = next
+	}
+	tikwmLast = slot
+	wait := slot.Sub(now)
+	tikwmMu.Unlock()
+
+	if wait <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 // --- Decision gate (unit-testable) ---------------------------------------
@@ -185,8 +209,11 @@ func tiktokCommentDecision(msg *telego.Message) (act bool, videoURL, commentID s
 		}
 	}
 	for _, m := range []string{msg.Text, msg.Caption} {
-		for _, tok := range tiktokURLRe.FindAllString(m, -1) {
-			candidates = append(candidates, strings.TrimRight(tok, trailingPunct))
+		for _, sub := range tiktokURLRe.FindAllStringSubmatch(m, -1) {
+			if len(sub) < 2 {
+				continue
+			}
+			candidates = append(candidates, strings.TrimRight(sub[1], trailingPunct))
 		}
 	}
 
@@ -217,7 +244,7 @@ func hasAnyMedia(msg *telego.Message) bool {
 // is what tikwm expects) and the comment id.
 func tiktokCommentIDFromURL(raw string) (videoURL, commentID string, ok bool) {
 	u, err := url.Parse(ensureScheme(raw))
-	if err != nil || !isTikTokHost(u.Host) {
+	if err != nil || (!strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https")) || u.User != nil || !isTikTokHost(u.Host) {
 		return "", "", false
 	}
 	if !strings.Contains(u.Path, "/video/") {
@@ -315,7 +342,9 @@ type tikwmCommentPage struct {
 // counts the remaining requests across the whole scan (top-level pages
 // plus reply threads); -1 on success means "budget exhausted".
 func tikwmGet(ctx context.Context, client *http.Client, budget *int, path string, q url.Values) (tikwmCommentPage, error) {
-	tikwmPace()
+	if err := tikwmPace(ctx); err != nil {
+		return tikwmCommentPage{}, err
+	}
 	*budget--
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, tikwmAPIHost+path+"?"+q.Encode(), nil)
@@ -419,19 +448,31 @@ func fetchTikTokComment(ctx context.Context, client *http.Client, videoURL, comm
 	return tikwmComment{}, errTikTokCommentNotFound
 }
 
-// tiktokCommentCaption builds the HTML caption: the in-chat sharer
-// credited with the comment, the comment text (if any), and the like
-// count. The TikTok is an inline "видео" link (videoURL) - it is always
-// present, whether the quote replies to an existing repost or stands
-// alone. The comment author is deliberately absent.
+// tiktokCommentCaption builds the HTML caption within Telegram's 4096
+// UTF-16 text limit. Use tiktokCommentCaptionLimit with telegoCaptionLimit
+// for photo/animation/album sends.
 func tiktokCommentCaption(sharer, text string, likes int64, videoURL string) string {
-	caption := fmt.Sprintf(msgTikTokCommentSharer,
-		html.EscapeString(sharer), html.EscapeString(videoURL))
-	if text != "" {
-		caption += "\n" + html.EscapeString(text)
+	return tiktokCommentCaptionLimit(sharer, text, likes, videoURL, telegoTextLimit)
+}
+
+// tiktokCommentCaptionLimit builds the HTML caption: the in-chat sharer
+// credited with the comment, the comment text (if any), and the like
+// count, defusing @mentions and truncating comment text to fit limit
+// UTF-16 code units without breaking HTML tags or entities.
+func tiktokCommentCaptionLimit(sharer, text string, likes int64, videoURL string, limit int) string {
+	header := fmt.Sprintf(msgTikTokCommentSharer,
+		html.EscapeString(shared.DefuseMentions(sharer)), html.EscapeString(videoURL))
+	likesLine := fmt.Sprintf(msgTikTokCommentLikes, shared.FormatNumber(likes))
+	if text == "" {
+		return header + "\n" + likesLine
 	}
-	caption += "\n" + fmt.Sprintf(msgTikTokCommentLikes, shared.FormatNumber(likes))
-	return caption
+	rem := limit - utf16Len(header) - utf16Len(likesLine) - 2
+	defused := shared.DefuseMentions(text)
+	trimmed := truncateHTMLPlain(defused, rem)
+	if trimmed == "" {
+		return header + "\n" + likesLine
+	}
+	return header + "\n" + html.EscapeString(trimmed) + "\n" + likesLine
 }
 
 // --- Delivery -------------------------------------------------------------
@@ -447,17 +488,15 @@ func replyParams(replyTo int) *telego.ReplyParameters {
 
 // sendTikTokComment delivers the quote as exactly one message: text, a
 // single image (URL first, download fallback), or a photo album. replyTo
-// makes the message a reply (0 = standalone). The text send disables the
-// link preview: the TikTok URL is deliberately presented as the inline
-// "видео" label only. Returns the sent messages for owner attribution -
-// their topic is the one Telegram put them in, and these sends pass no
-// message_thread_id.
+// makes the message a reply (0 = standalone). threadID preserves forum
+// topic placement.
 func sendTikTokComment(
 	ctx context.Context,
 	snd youtubeMediaSender,
 	client *http.Client,
 	workDir string,
 	chatID int64,
+	threadID int,
 	caption string,
 	images []string,
 	replyTo int,
@@ -466,6 +505,7 @@ func sendTikTokComment(
 	case len(images) == 0:
 		m, err := snd.SendMessage(ctx, &telego.SendMessageParams{
 			ChatID:             telego.ChatID{ID: chatID},
+			MessageThreadID:    threadID,
 			Text:               caption,
 			ParseMode:          telego.ModeHTML,
 			LinkPreviewOptions: &telego.LinkPreviewOptions{IsDisabled: true},
@@ -474,25 +514,28 @@ func sendTikTokComment(
 		if err != nil {
 			return nil, err
 		}
-		return []sentMessage{sentMessageOf(m)}, nil
+		return confirmSentMessage(m)
 
 	case len(images) == 1:
-		ids, err := sendCommentSingleImage(ctx, snd, chatID, caption, images[0], replyTo)
+		ids, err := sendCommentSingleImage(ctx, snd, chatID, threadID, caption, images[0], replyTo)
 		if err == nil {
 			return ids, nil
 		}
-		ids, ferr := sendCommentLocalImage(ctx, snd, client, workDir, chatID, caption, images[0], replyTo)
+		ids, ferr := sendCommentLocalImage(ctx, snd, client, workDir, chatID, threadID, caption, images[0], replyTo)
 		if ferr != nil {
 			return nil, err
 		}
 		return ids, nil
 
 	default:
-		ids, err := sendCommentAlbum(ctx, snd, chatID, caption, images, replyTo)
+		if len(images) > xpostMaxAlbumItems {
+			images = images[:xpostMaxAlbumItems]
+		}
+		ids, err := sendCommentAlbum(ctx, snd, chatID, threadID, caption, images, replyTo)
 		if err == nil {
 			return ids, nil
 		}
-		ids, ferr := sendCommentLocalAlbum(ctx, snd, client, workDir, chatID, caption, images, replyTo)
+		ids, ferr := sendCommentLocalAlbum(ctx, snd, client, workDir, chatID, threadID, caption, images, replyTo)
 		if ferr != nil {
 			return nil, err
 		}
@@ -507,10 +550,11 @@ func isGIFMedia(u string) bool {
 
 // sendCommentSingleImage sends one image by URL: animation for GIFs,
 // photo otherwise. replyTo makes the message a reply (0 = standalone).
-func sendCommentSingleImage(ctx context.Context, snd youtubeMediaSender, chatID int64, caption, imageURL string, replyTo int) ([]sentMessage, error) {
+func sendCommentSingleImage(ctx context.Context, snd youtubeMediaSender, chatID int64, threadID int, caption, imageURL string, replyTo int) ([]sentMessage, error) {
 	if isGIFMedia(imageURL) {
 		m, err := snd.SendAnimation(ctx, &telego.SendAnimationParams{
 			ChatID:          telego.ChatID{ID: chatID},
+			MessageThreadID: threadID,
 			Animation:       telego.InputFile{URL: imageURL},
 			Caption:         caption,
 			ParseMode:       telego.ModeHTML,
@@ -519,10 +563,11 @@ func sendCommentSingleImage(ctx context.Context, snd youtubeMediaSender, chatID 
 		if err != nil {
 			return nil, err
 		}
-		return []sentMessage{sentMessageOf(m)}, nil
+		return confirmSentMessage(m)
 	}
 	m, err := snd.SendPhoto(ctx, &telego.SendPhotoParams{
 		ChatID:          telego.ChatID{ID: chatID},
+		MessageThreadID: threadID,
 		Photo:           telego.InputFile{URL: imageURL},
 		Caption:         caption,
 		ParseMode:       telego.ModeHTML,
@@ -531,13 +576,13 @@ func sendCommentSingleImage(ctx context.Context, snd youtubeMediaSender, chatID 
 	if err != nil {
 		return nil, err
 	}
-	return []sentMessage{sentMessageOf(m)}, nil
+	return confirmSentMessage(m)
 }
 
 // downloadCommentImage fetches one comment image into workDir.
 func downloadCommentImage(ctx context.Context, client *http.Client, imageURL, path string) error {
 	parsed, err := url.Parse(imageURL)
-	if err != nil || parsed.Scheme != "https" {
+	if err != nil || parsed.Scheme != "https" || parsed.Host == "" || parsed.User != nil {
 		return fmt.Errorf("invalid image URL")
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, imageURL, nil)
@@ -572,7 +617,7 @@ func downloadCommentImage(ctx context.Context, client *http.Client, imageURL, pa
 
 // sendCommentLocalImage is the download fallback for one image: sniffs the
 // bytes so a GIF keeps its animation even when the URL lied.
-func sendCommentLocalImage(ctx context.Context, snd youtubeMediaSender, client *http.Client, workDir string, chatID int64, caption, imageURL string, replyTo int) ([]sentMessage, error) {
+func sendCommentLocalImage(ctx context.Context, snd youtubeMediaSender, client *http.Client, workDir string, chatID int64, threadID int, caption, imageURL string, replyTo int) ([]sentMessage, error) {
 	path := filepath.Join(workDir, "comment-img")
 	if err := downloadCommentImage(ctx, client, imageURL, path); err != nil {
 		return nil, err
@@ -590,6 +635,7 @@ func sendCommentLocalImage(ctx context.Context, snd youtubeMediaSender, client *
 	if http.DetectContentType(head[:n]) == "image/gif" {
 		m, err := snd.SendAnimation(ctx, &telego.SendAnimationParams{
 			ChatID:          telego.ChatID{ID: chatID},
+			MessageThreadID: threadID,
 			Animation:       telego.InputFile{File: f},
 			Caption:         caption,
 			ParseMode:       telego.ModeHTML,
@@ -598,10 +644,11 @@ func sendCommentLocalImage(ctx context.Context, snd youtubeMediaSender, client *
 		if err != nil {
 			return nil, err
 		}
-		return []sentMessage{sentMessageOf(m)}, nil
+		return confirmSentMessage(m)
 	}
 	m, err := snd.SendPhoto(ctx, &telego.SendPhotoParams{
 		ChatID:          telego.ChatID{ID: chatID},
+		MessageThreadID: threadID,
 		Photo:           telego.InputFile{File: f},
 		Caption:         caption,
 		ParseMode:       telego.ModeHTML,
@@ -610,12 +657,15 @@ func sendCommentLocalImage(ctx context.Context, snd youtubeMediaSender, client *
 	if err != nil {
 		return nil, err
 	}
-	return []sentMessage{sentMessageOf(m)}, nil
+	return confirmSentMessage(m)
 }
 
 // sendCommentAlbum sends 2+ images as one album by URL, caption on the
 // first item. replyTo makes the album a reply (0 = standalone).
-func sendCommentAlbum(ctx context.Context, snd youtubeMediaSender, chatID int64, caption string, images []string, replyTo int) ([]sentMessage, error) {
+func sendCommentAlbum(ctx context.Context, snd youtubeMediaSender, chatID int64, threadID int, caption string, images []string, replyTo int) ([]sentMessage, error) {
+	if len(images) > xpostMaxAlbumItems {
+		images = images[:xpostMaxAlbumItems]
+	}
 	media := make([]telego.InputMedia, 0, len(images))
 	for i, imageURL := range images {
 		item := &telego.InputMediaPhoto{Media: telego.InputFile{URL: imageURL}}
@@ -627,18 +677,22 @@ func sendCommentAlbum(ctx context.Context, snd youtubeMediaSender, chatID int64,
 	}
 	sent, err := snd.SendMediaGroup(ctx, &telego.SendMediaGroupParams{
 		ChatID:          telego.ChatID{ID: chatID},
+		MessageThreadID: threadID,
 		Media:           media,
 		ReplyParameters: replyParams(replyTo),
 	})
 	if err != nil {
 		return nil, err
 	}
-	return sentMessagesOf(sent), nil
+	return confirmSentMessages(sent)
 }
 
 // sendCommentLocalAlbum is the download fallback for albums. GIF items
 // degrade to static photos (Telegram albums cannot carry animations).
-func sendCommentLocalAlbum(ctx context.Context, snd youtubeMediaSender, client *http.Client, workDir string, chatID int64, caption string, images []string, replyTo int) ([]sentMessage, error) {
+func sendCommentLocalAlbum(ctx context.Context, snd youtubeMediaSender, client *http.Client, workDir string, chatID int64, threadID int, caption string, images []string, replyTo int) ([]sentMessage, error) {
+	if len(images) > xpostMaxAlbumItems {
+		images = images[:xpostMaxAlbumItems]
+	}
 	media := make([]telego.InputMedia, 0, len(images))
 	for i, imageURL := range images {
 		path := filepath.Join(workDir, "comment-img-"+strconv.Itoa(i))
@@ -659,13 +713,14 @@ func sendCommentLocalAlbum(ctx context.Context, snd youtubeMediaSender, client *
 	}
 	sent, err := snd.SendMediaGroup(ctx, &telego.SendMediaGroupParams{
 		ChatID:          telego.ChatID{ID: chatID},
+		MessageThreadID: threadID,
 		Media:           media,
 		ReplyParameters: replyParams(replyTo),
 	})
 	if err != nil {
 		return nil, err
 	}
-	return sentMessagesOf(sent), nil
+	return confirmSentMessages(sent)
 }
 
 // --- Pipeline -------------------------------------------------------------
@@ -701,7 +756,7 @@ func validateTikTokVideo(videoPath string) error {
 		return err
 	}
 	if fi.Size() > maxVideoSize {
-		return fmt.Errorf("tiktok: video too large (%d bytes)", fi.Size())
+		return fmt.Errorf("tiktok: %w (%d bytes)", errVideoTooLarge, fi.Size())
 	}
 	if !ffprobeHasAudio(videoPath) {
 		return errors.New("tiktok: no audio stream")
@@ -719,6 +774,7 @@ func postTikTokVideo(
 	log *slog.Logger,
 	workDir string,
 	chatID int64,
+	threadID int,
 	videoURL string,
 	sharer *telego.User,
 	owners ownerRecorder,
@@ -741,10 +797,11 @@ func postTikTokVideo(
 	defer file.Close()
 
 	sent, err := snd.SendVideo(ctx, &telego.SendVideoParams{
-		ChatID: telego.ChatID{ID: chatID},
-		Video:  telego.InputFile{File: file},
+		ChatID:          telego.ChatID{ID: chatID},
+		MessageThreadID: threadID,
+		Video:           telego.InputFile{File: file},
 	})
-	if err != nil {
+	if err != nil || sent == nil || sent.MessageID <= 0 {
 		log.Warn("tiktok comment: video send failed, quoting standalone",
 			"chat_id", chatID, "error", err)
 		return 0
@@ -789,25 +846,30 @@ func processTikTokComment(
 ) {
 	chatID := msg.Chat.ID
 	msgID := msg.GetMessageID()
+	threadID := msg.MessageThreadID
 
 	comment, err := fetchTikTokComment(ctx, client, videoURL, commentID)
 	if err != nil {
 		log.Warn("tiktok comment: fetch failed",
 			"chat_id", chatID, "message_id", msgID, "comment_id", commentID, "error", err)
-		sendDecline(ctx, snd, log, chatID, msgID, publicPureFailure(), "tiktok comment: decline note send failed")
+		sendDecline(ctx, snd, log, chatID, msgID, threadID, publicPureFailure(), "tiktok comment: decline note send failed")
 		return
 	}
 
 	workDir, err := os.MkdirTemp("", "bidlobot-ttcomment-")
 	if err != nil {
 		log.Error("tiktok comment: temp dir failed", "chat_id", chatID, "error", err)
-		sendDecline(ctx, snd, log, chatID, msgID, publicPureFailure(), "tiktok comment: decline note send failed")
+		sendDecline(ctx, snd, log, chatID, msgID, threadID, publicPureFailure(), "tiktok comment: decline note send failed")
 		return
 	}
 	defer os.RemoveAll(workDir)
 
-	caption := tiktokCommentCaption(shared.UserDisplay(msg.From.Username, msg.From.FirstName),
-		comment.Text, comment.DiggCount, videoURL)
+	captionLimit := telegoTextLimit
+	if len(comment.Images) > 0 {
+		captionLimit = telegoCaptionLimit
+	}
+	caption := tiktokCommentCaptionLimit(plainUserDisplay(msg.From.Username, msg.From.FirstName),
+		comment.Text, comment.DiggCount, videoURL, captionLimit)
 
 	replyTo := 0
 	if videos != nil {
@@ -822,21 +884,21 @@ func processTikTokComment(
 			// carry it: post it first, then reply the comment to the
 			// fresh post. A media-bearing original is kept instead of
 			// being duplicated.
-			replyTo = postTikTokVideo(ctx, snd, log, workDir, chatID, videoURL, msg.From, owners, videos)
+			replyTo = postTikTokVideo(ctx, snd, log, workDir, chatID, threadID, videoURL, msg.From, owners, videos)
 		}
 	}
 
-	sent, sendErr := sendTikTokComment(ctx, snd, client, workDir, chatID, caption, comment.Images, replyTo)
+	sent, sendErr := sendTikTokComment(ctx, snd, client, workDir, chatID, threadID, caption, comment.Images, replyTo)
 	if sendErr != nil && replyTo != 0 {
 		// Reply target gone (the repost was deleted): resend standalone.
 		log.Info("tiktok comment: reply send failed, resending standalone",
 			"chat_id", chatID, "message_id", msgID, "reply_to", replyTo, "error", sendErr)
-		sent, sendErr = sendTikTokComment(ctx, snd, client, workDir, chatID, caption, comment.Images, 0)
+		sent, sendErr = sendTikTokComment(ctx, snd, client, workDir, chatID, threadID, caption, comment.Images, 0)
 	}
 	if sendErr != nil {
 		log.Warn("tiktok comment: quote send failed; leaving original intact",
 			"chat_id", chatID, "message_id", msgID, "error", sendErr)
-		sendDecline(ctx, snd, log, chatID, msgID, publicPureFailure(), "tiktok comment: decline note send failed")
+		sendDecline(ctx, snd, log, chatID, msgID, threadID, publicPureFailure(), "tiktok comment: decline note send failed")
 		return
 	}
 

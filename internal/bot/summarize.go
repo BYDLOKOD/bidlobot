@@ -127,6 +127,7 @@ func (a *App) handleSummarize(_ *th.Context, msg telego.Message) error {
 	pctx, pcancel := a.summarize.OpContext(summarizePlaceholderTO)
 	placeholder, err := a.summarizeSender.SendMessage(pctx, &telego.SendMessageParams{
 		ChatID:          telego.ChatID{ID: msg.Chat.ID},
+		MessageThreadID: msg.MessageThreadID,
 		Text:            text.MsgSummarizeWorking,
 		ReplyParameters: &telego.ReplyParameters{MessageID: msg.MessageID},
 	})
@@ -144,8 +145,9 @@ func (a *App) handleSummarize(_ *th.Context, msg telego.Message) error {
 		defer a.summarize.Release(absChatID)
 		body, meta, serr := a.summarize.Summarize(absChatID, args.n, args.questions)
 
-		// Enqueue for later retry if Pi failed.
-		if serr != nil && a.deferredQ != nil {
+		// Enqueue for later retry only on transient failures (never on
+		// ErrNoMessages or context.Canceled).
+		if a.deferredQ != nil && shouldEnqueueSummarizeRetry(serr) {
 			payload, _ := json.Marshal(storage.SummarizePayload{
 				N:             args.n,
 				Questions:     args.questions,
@@ -179,6 +181,16 @@ func (a *App) handleSummarize(_ *th.Context, msg telego.Message) error {
 	return nil
 }
 
+// shouldEnqueueSummarizeRetry reports whether a summarize failure is
+// transient and worth queuing for /flush (never ErrNoMessages or
+// context.Canceled).
+func shouldEnqueueSummarizeRetry(serr error) bool {
+	if serr == nil {
+		return false
+	}
+	return !errors.Is(serr, summarize.ErrNoMessages) && !errors.Is(serr, context.Canceled)
+}
+
 // composeSummaryMessage maps a Summarize outcome to the plain-text body
 // that replaces the placeholder. The model output is untrusted and goes
 // into a public message, so no ParseMode is ever set by the caller and
@@ -201,15 +213,19 @@ func composeSummaryMessage(body string, meta summarize.Meta, requester string, s
 	if body == "" {
 		return text.ErrSummarizeProvider
 	}
-	if r := []rune(body); len(r) > summarizeBodyLimit {
-		body = strings.TrimSpace(string(r[:summarizeBodyLimit])) + "..."
+	// Defuse mentions BEFORE measuring/truncating against Telegram's
+	// 4096 UTF-16 limit so a summary full of '@' or astral emoji can
+	// never overflow after U+2060 insertion.
+	footer := defuseMentions("\n\n—\n" + summarizeFooter(meta, requester))
+	defusedBody := defuseMentions(body)
+	if r := []rune(defusedBody); len(r) > summarizeBodyLimit {
+		defusedBody = strings.TrimSpace(string(r[:summarizeBodyLimit])) + "..."
 	}
-	footer := "\n\n—\n" + summarizeFooter(meta, requester)
-	// Untrusted model output and the @requester go into a public,
-	// no-ParseMode message; defuse so nothing renders as a real,
-	// notifying Telegram mention (a member could otherwise steer the
-	// summary into mass-pinging the chat).
-	return defuseMentions(body + footer)
+	budget := telegoTextLimit - utf16Len(footer)
+	if utf16Len(defusedBody) > budget {
+		defusedBody = truncateUTF16(defusedBody, budget)
+	}
+	return defusedBody + footer
 }
 
 // defuseMentions breaks Telegram's bare-"@username" auto-mention in

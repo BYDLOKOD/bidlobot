@@ -207,9 +207,9 @@ func withTikwmStub(t *testing.T, listPages, replyPages map[string]string) (*tikw
 	stub := &tikwmStub{listPages: listPages, replyPages: replyPages}
 	srv := httptest.NewServer(stub)
 	t.Cleanup(srv.Close)
-	prevHost, prevInterval := tikwmAPIHost, tikwmMinInterval
-	tikwmAPIHost, tikwmMinInterval = srv.URL, 0
-	t.Cleanup(func() { tikwmAPIHost, tikwmMinInterval = prevHost, prevInterval })
+	prevHost, prevInterval, prevClient := tikwmAPIHost, tikwmMinInterval, tiktokCommentHTTPClient
+	tikwmAPIHost, tikwmMinInterval, tiktokCommentHTTPClient = srv.URL, 0, srv.Client()
+	t.Cleanup(func() { tikwmAPIHost, tikwmMinInterval, tiktokCommentHTTPClient = prevHost, prevInterval, prevClient })
 	return stub, srv
 }
 

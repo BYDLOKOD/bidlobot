@@ -2,13 +2,13 @@
 id: "07"
 title: "Fix media pipelines SSRF, flush, concurrency, thread IDs and limits"
 priority: "P0"
-status: "pending"
+status: done
 depends_on: ["G6"]
 gate_out: "G7"
 tz: ["FR-08", "FR-09", "FR-10", "FR-11", "FR-12", "FR-15", "NFR-01", "NFR-02", "NFR-03"]
 scenarios: ["scenarios/06-media-pipelines.feature"]
 contracts: ["docs/contracts/audit_findings.md"]
-files: ["internal/bot/repost_common.go", "internal/bot/tiktok_repost.go", "internal/bot/tiktok_source.go", "internal/bot/tiktok_comment.go", "internal/bot/tiktok_audio.go", "internal/bot/tiktok_photos.go", "internal/bot/instagram_repost.go", "internal/bot/xpost.go", "internal/bot/youtube_sanitizer.go", "internal/bot/youtube_entities.go", "internal/bot/summarize.go", "internal/bot/deferred.go"]
+files: ["internal/bot/app.go", "internal/bot/cooldown.go", "internal/bot/routes.go", "internal/bot/repost_common.go", "internal/bot/tiktok_repost.go", "internal/bot/tiktok_source.go", "internal/bot/tiktok_comment.go", "internal/bot/tiktok_audio.go", "internal/bot/tiktok_photos.go", "internal/bot/instagram_repost.go", "internal/bot/xpost.go", "internal/bot/youtube_sanitizer.go", "internal/bot/youtube_entities.go", "internal/bot/summarize.go", "internal/bot/deferred.go"]
 verify: ["GOMAXPROCS=1 nice -n 19 go test -p 1 -race -count=1 ./internal/bot/..."]
 ---
 
@@ -30,4 +30,5 @@ Basis: FR-08..FR-12, FR-15, NFR-01..NFR-03 (audit findings M1..M11).
 
 ## Verification evidence
 
-Pending
+
+- GOMAXPROCS=1 nice -n 19 go test -p 1 -race -count=1 ./internal/bot/... && go vet ./... && go build ./... | all tests PASS under -race across 2 clean passes (16.123s, 16.096s), all M1..M11 fixed and verified, Step 8 ACCEPT | pre-existing Task 09 docs/deploy edits untouched

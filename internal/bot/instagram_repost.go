@@ -211,7 +211,7 @@ var igSlot = make(chan struct{}, 1)
 func instagramReposter(a *App) th.Handler {
 	return func(thctx *th.Context, update telego.Update) error {
 		if msg := update.Message; msg != nil {
-			a.dispatchInstagram(msg)
+			a.dispatchInstagram(thctx, msg)
 		}
 		return thctx.Next(update)
 	}
@@ -220,9 +220,12 @@ func instagramReposter(a *App) th.Handler {
 // dispatchInstagram runs the detector and, on a hit, either starts the
 // download in the single slot or queues the link when a download is already
 // running. Both branches leave the update loop through shared.Go.
-func (a *App) dispatchInstagram(msg *telego.Message) {
+func (a *App) dispatchInstagram(thctx *th.Context, msg *telego.Message) {
 	act, postURL := instagramDecision(msg)
 	if !act {
+		return
+	}
+	if !claimContent(thctx) {
 		return
 	}
 	snd := a.sanitizerSender()
@@ -264,6 +267,7 @@ func processInstagram(
 ) {
 	chatID := msg.Chat.ID
 	msgID := msg.GetMessageID()
+	threadID := msg.MessageThreadID
 
 	workDir, err := os.MkdirTemp("", "bidlobot-instagram-")
 	if err != nil {
@@ -279,7 +283,7 @@ func processInstagram(
 		if dlErr != nil {
 			if errors.Is(dlErr, errNoVideo) {
 				log.Info("instagram: post has no video, declining", "chat_id", chatID, "url", postURL)
-				sendDecline(ctx, snd, log, chatID, msgID, publicPureFailure(), "instagram: decline note send failed")
+				sendDecline(ctx, snd, log, chatID, msgID, threadID, publicPureFailure(), "instagram: decline note send failed")
 				return
 			}
 			log.Warn("instagram: download failed, queuing", "chat_id", chatID, "url", postURL, "error", dlErr)
@@ -289,12 +293,16 @@ func processInstagram(
 	}
 	defer os.Remove(videoPath)
 
+	rawCaption := msg.Caption
+	if rawCaption == "" {
+		rawCaption = msg.Text
+	}
 	// Step 2: Repost (upload first, delete after).
-	_, out, _ := repostVideoTail(ctx, snd, log, owners, msg.From, chatID, msgID, videoPath,
-		repostCaption(msg.From.Username, msg.From.FirstName, msg.Caption), "instagram")
+	_, out, _ := repostVideoTail(ctx, snd, log, owners, msg.From, chatID, msgID, threadID, videoPath,
+		repostCaption(msg.From.Username, msg.From.FirstName, rawCaption), "instagram")
 	switch out {
 	case repostPermanent:
-		sendDecline(ctx, snd, log, chatID, msgID, publicPureFailure(), "instagram: decline note send failed")
+		sendDecline(ctx, snd, log, chatID, msgID, threadID, publicPureFailure(), "instagram: decline note send failed")
 	case repostTransient:
 		enqueueRepostOrFail(ctx, snd, log, queue, msg, storage.DeferredInstagram, postURL)
 	}
@@ -310,7 +318,7 @@ func tryInstagramExport(
 	owners ownerRecorder,
 	opts InstagramDownloadOptions,
 	chatID int64,
-	msgID int,
+	msgID, threadID int,
 	userID int64,
 	url, username, firstName, caption string,
 ) error {
@@ -326,7 +334,7 @@ func tryInstagramExport(
 			// No retry can turn this into a video: report once and let the
 			// caller drop the job instead of keeping it for 48h.
 			log.Info("instagram flush: post has no video, declining", "chat_id", chatID, "url", url)
-			sendDecline(ctx, snd, log, chatID, msgID, publicPureFailure(), "instagram: decline note send failed")
+			sendDecline(ctx, snd, log, chatID, msgID, threadID, publicPureFailure(), "instagram: decline note send failed")
 			return nil
 		}
 		return fmt.Errorf("download: %w", err)
@@ -337,14 +345,12 @@ func tryInstagramExport(
 		ID:        userID,
 		Username:  username,
 		FirstName: firstName,
-	}, chatID, msgID, videoPath, repostCaption(username, firstName, caption), "instagram flush")
-	if out == repostPermanent && isAPIPermanent(tailErr) {
-		// Telegram refused the upload: no retry can fix it. Report once and
-		// let the caller drop the job instead of re-downloading it on every
-		// /flush for the rest of the TTL.
-		log.Info("instagram flush: upload rejected by the API, dropping job",
+	}, chatID, msgID, threadID, videoPath, repostCaption(username, firstName, caption), "instagram flush")
+	if out == repostPermanent {
+		// Oversized video or 4xx Telegram refusal: no retry can fix it.
+		log.Info("instagram flush: upload permanently rejected, dropping job",
 			"chat_id", chatID, "url", url, "error", tailErr)
-		sendDecline(ctx, snd, log, chatID, msgID, publicPureFailure(), "instagram: decline note send failed")
+		sendDecline(ctx, snd, log, chatID, msgID, threadID, publicPureFailure(), "instagram: decline note send failed")
 		return nil
 	}
 	if tailErr != nil {
