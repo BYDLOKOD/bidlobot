@@ -1,0 +1,6 @@
+{"ts": 1798496100, "action": "card", "task": "card", "status": "pinned", "note": "card.json | rev1 | turn1"}
+{"ts": 1798496846, "action": "start", "task": "01", "status": "active", "note": "coordinator, RDD baseline + ignore hardening + orphan dir cleanup, todo.py validate + git check-ignore"}
+{"ts": 1798496883, "action": "pass", "task": "01", "status": "clean", "note": "clean: todo.py validate + audit-links exit 0, 10 tasks cover FR-01..FR-18 and NFR-01..NFR-05"}
+{"ts": 1798496883, "action": "pass", "task": "01", "status": "clean", "note": "clean: git check-ignore confirms /env and .omp/jev/ ignored, .dockerignore updated, internal/farmweb and internal/gameengine removed"}
+{"ts": 1798496959, "action": "review", "task": "01", "status": "accept", "note": "accept: independent Step 8 reviewer verified all 6 zero-trust checks (validate=0, audit-links=0, /env & .omp ignored, empty orphan dirs removed, card/ledger/TZ/TODO synced)"}
+{"ts": 1798496959, "action": "done", "task": "01", "status": "done", "note": "todo.py validate && audit-links && git check-ignore env .omp/jev/context | exit 0, 10 tasks valid, 0 missing_files_on_done, /env and .omp/jev/ ignored, internal/farmweb and internal/gameengine removed | local repo checks only"}
