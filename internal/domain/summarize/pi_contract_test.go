@@ -5,11 +5,18 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 )
+
+func newSleepGrandchild() *exec.Cmd {
+	cmd := exec.Command("sh", "-c", "sleep 30")
+	cmd.Stdout = os.Stdout
+	return cmd
+}
 
 // TestBuildPromptReturnsSystemAndTranscript verifies that BuildPrompt
 // returns explicit SystemPrompt and Transcript strings instead of GLM
@@ -361,4 +368,67 @@ func TestBuildPromptEmptyWindowReturnsNotOk(t *testing.T) {
 // accepts a PiRunner instead of the deprecated GLM Completer.
 func TestSummarizeServiceUsesPiRunner(t *testing.T) {
 	var _ = NewPiRunner("omp", "deepseek/deepseek-v4-flash")
+}
+
+func TestExecRunnerStripsSecretsAndKillsProcessGroup(t *testing.T) {
+	if os.Getenv("BIDLOBOT_SECRET_PROBE") == "1" {
+		if os.Getenv("TG_BOT_TOKEN") != "" || os.Getenv("BOT_OWNER_ID") != "" ||
+			os.Getenv("INSTAGRAM_COOKIES") != "" || os.Getenv("INSTAGRAM_PROXY") != "" {
+			os.Exit(42)
+		}
+		final := `{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"clean-env"}],"usage":{"cost":{"total":0.0001}}}}` + "\n"
+		_, _ = os.Stdout.WriteString(final)
+		os.Exit(0)
+	}
+	if os.Getenv("BIDLOBOT_GRANDCHILD_HANG") == "1" {
+		// Spawn a grandchild that inherits stdout and sleeps 30s.
+		// Without Setpgid + group kill, parent Wait/Read hangs 30s.
+		cmd := newSleepGrandchild()
+		if err := cmd.Start(); err != nil {
+			os.Exit(43)
+		}
+		time.Sleep(30 * time.Second)
+		os.Exit(0)
+	}
+
+	t.Run("strips bot secrets from child env", func(t *testing.T) {
+		t.Setenv("BIDLOBOT_SECRET_PROBE", "1")
+		t.Setenv("TG_BOT_TOKEN", "123456:SUPERSECRET")
+		t.Setenv("BOT_OWNER_ID", "99999")
+		t.Setenv("INSTAGRAM_COOKIES", "/secret/cookies.txt")
+		t.Setenv("INSTAGRAM_PROXY", "http://user:pass@proxy:8080")
+
+		comp, err := (execRunner{}).Run(
+			context.Background(),
+			os.Args[0],
+			[]string{"-test.run=TestExecRunnerStripsSecretsAndKillsProcessGroup"},
+			"probe",
+		)
+		if err != nil {
+			t.Fatalf("expected clean child env, got err: %v", err)
+		}
+		if comp.Text != "clean-env" {
+			t.Fatalf("unexpected output: %q", comp.Text)
+		}
+	})
+
+	t.Run("kills entire process group promptly on timeout", func(t *testing.T) {
+		t.Setenv("BIDLOBOT_GRANDCHILD_HANG", "1")
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		_, err := (execRunner{}).Run(
+			ctx,
+			os.Args[0],
+			[]string{"-test.run=TestExecRunnerStripsSecretsAndKillsProcessGroup"},
+			"hang",
+		)
+		elapsed := time.Since(start)
+		if err == nil {
+			t.Fatal("expected timeout error")
+		}
+		if elapsed > 4*time.Second {
+			t.Fatalf("execRunner hung on grandchild holding stdout: elapsed=%v", elapsed)
+		}
+	})
 }

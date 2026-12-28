@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // DefaultDuration is the voting window length. 60s is a balance between
@@ -91,7 +92,7 @@ func NewBattle(id string, absChatID int64, leftLabel, rightLabel string, started
 	if left == "" || right == "" {
 		return nil, ErrBadLabels
 	}
-	if len(left) > MaxLabelLen || len(right) > MaxLabelLen {
+	if utf8.RuneCountInString(left) > MaxLabelLen || utf8.RuneCountInString(right) > MaxLabelLen {
 		return nil, fmt.Errorf("%w: max label length is %d", ErrBadLabels, MaxLabelLen)
 	}
 	if duration <= 0 {
@@ -170,22 +171,29 @@ func (b *Battle) Tally(now time.Time) *Result {
 	return r
 }
 
+type battleMsgKey struct {
+	absChatID int64
+	msgID     int
+}
+
+const maxActiveBattles = 512
+
 // Registry is the thread-safe in-memory store of active battles.
 // Battles are addressable both by their ID (for the goroutine that
-// finishes them) and by their per-side message ID (for the reaction
-// observer).
+// finishes them) and by their per-chat, per-side message ID (for the
+// reaction observer).
 type Registry struct {
 	mu         sync.RWMutex
 	byID       map[string]*Battle
-	byLeftMsg  map[int]*Battle
-	byRightMsg map[int]*Battle
+	byLeftMsg  map[battleMsgKey]*Battle
+	byRightMsg map[battleMsgKey]*Battle
 }
 
 func NewRegistry() *Registry {
 	return &Registry{
 		byID:       make(map[string]*Battle),
-		byLeftMsg:  make(map[int]*Battle),
-		byRightMsg: make(map[int]*Battle),
+		byLeftMsg:  make(map[battleMsgKey]*Battle),
+		byRightMsg: make(map[battleMsgKey]*Battle),
 	}
 }
 
@@ -198,7 +206,26 @@ func (r *Registry) Add(b *Battle) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if _, exists := r.byID[b.ID]; exists {
+		r.removeLocked(b.ID)
+	} else if len(r.byID) >= maxActiveBattles {
+		r.evictOldestLocked()
+	}
 	r.byID[b.ID] = b
+}
+
+func (r *Registry) evictOldestLocked() {
+	var oldestID string
+	var oldestAt time.Time
+	first := true
+	for id, b := range r.byID {
+		if first || b.StartedAt.Before(oldestAt) {
+			oldestID, oldestAt, first = id, b.StartedAt, false
+		}
+	}
+	if !first {
+		r.removeLocked(oldestID)
+	}
 }
 
 // SetMessageIDs records the per-side Telegram message IDs and registers
@@ -213,30 +240,32 @@ func (r *Registry) SetMessageIDs(id string, leftMsgID, rightMsgID int) {
 		return
 	}
 	if b.LeftMessageID != 0 {
-		delete(r.byLeftMsg, b.LeftMessageID)
+		delete(r.byLeftMsg, battleMsgKey{absChatID: b.AbsChatID, msgID: b.LeftMessageID})
 	}
 	if b.RightMessageID != 0 {
-		delete(r.byRightMsg, b.RightMessageID)
+		delete(r.byRightMsg, battleMsgKey{absChatID: b.AbsChatID, msgID: b.RightMessageID})
 	}
 	b.LeftMessageID = leftMsgID
 	b.RightMessageID = rightMsgID
 	if leftMsgID != 0 {
-		r.byLeftMsg[leftMsgID] = b
+		r.byLeftMsg[battleMsgKey{absChatID: b.AbsChatID, msgID: leftMsgID}] = b
 	}
 	if rightMsgID != 0 {
-		r.byRightMsg[rightMsgID] = b
+		r.byRightMsg[battleMsgKey{absChatID: b.AbsChatID, msgID: rightMsgID}] = b
 	}
 }
 
 // LookupByMessageID returns the battle and the side a reaction message
-// belongs to. ok is false when no battle owns that message.
-func (r *Registry) LookupByMessageID(msgID int) (b *Battle, side Side, ok bool) {
+// belongs to within absChatID. ok is false when no battle in that chat
+// owns that message.
+func (r *Registry) LookupByMessageID(absChatID int64, msgID int) (b *Battle, side Side, ok bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	if v, found := r.byLeftMsg[msgID]; found {
+	k := battleMsgKey{absChatID: absChatID, msgID: msgID}
+	if v, found := r.byLeftMsg[k]; found {
 		return v, SideLeft, true
 	}
-	if v, found := r.byRightMsg[msgID]; found {
+	if v, found := r.byRightMsg[k]; found {
 		return v, SideRight, true
 	}
 	return nil, 0, false
@@ -253,16 +282,20 @@ func (r *Registry) Get(id string) *Battle {
 func (r *Registry) Remove(id string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.removeLocked(id)
+}
+
+func (r *Registry) removeLocked(id string) {
 	b, ok := r.byID[id]
 	if !ok {
 		return
 	}
 	delete(r.byID, id)
 	if b.LeftMessageID != 0 {
-		delete(r.byLeftMsg, b.LeftMessageID)
+		delete(r.byLeftMsg, battleMsgKey{absChatID: b.AbsChatID, msgID: b.LeftMessageID})
 	}
 	if b.RightMessageID != 0 {
-		delete(r.byRightMsg, b.RightMessageID)
+		delete(r.byRightMsg, battleMsgKey{absChatID: b.AbsChatID, msgID: b.RightMessageID})
 	}
 }
 

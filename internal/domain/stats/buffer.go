@@ -7,6 +7,11 @@ import (
 	"time"
 )
 
+// moscowTZ is UTC+3 year-round (Russia abolished DST in 2014). Using a
+// fixed zone avoids disk tzdata lookups on every message and eliminates
+// nil-location panics in minimal container images.
+var moscowTZ = time.FixedZone("MSK", 3*60*60)
+
 type bufferEntry struct {
 	countDelta int64
 	firstSeen  time.Time
@@ -20,21 +25,29 @@ type dailyEntry struct {
 
 // moscowDay returns the Europe/Moscow calendar day for ts, as "YYYY-MM-DD".
 func moscowDay(ts time.Time) string {
-	moscow, _ := time.LoadLocation("Europe/Moscow")
-	return ts.In(moscow).Format("2006-01-02")
+	return ts.In(moscowTZ).Format("2006-01-02")
 }
 
 // Buffer accumulates lifetime and daily (Moscow-calendar) deltas, flushing
 // both atomically to the Store. The daily layer makes GetTodayByChat
 // durable across flushes and restarts.
+//
+// Lock ordering: flushMu -> mu (strictly acyclic). Increment acquires only
+// mu so hot-path writes never block behind DB I/O. Readers acquire
+// flushMu.RLock() so no delta can disappear mid-flush between DB and pending.
 type Buffer struct {
+	flushMu      sync.RWMutex
 	mu           sync.Mutex
 	pending      map[FlushKey]*bufferEntry
 	dailyPending map[string]map[FlushKey]*dailyEntry
 	store        Store
 	log          *slog.Logger
-	ticker       *time.Ticker
-	stopCh       chan struct{}
+
+	runMu    sync.Mutex
+	started  bool
+	doneCh   chan struct{}
+	stopCh   chan struct{}
+	stopOnce sync.Once
 }
 
 // NewBuffer создаёт новый буфер со слоём накопления дельт для последующей записи.
@@ -87,28 +100,45 @@ func (b *Buffer) Increment(userID, absChatID int64, ts time.Time) {
 // Run запускает горутину с периодическим сбросом буфера.
 // Завершение вызывается по закрытии ctx или явному Stop.
 func (b *Buffer) Run(ctx context.Context, interval time.Duration) {
-	b.ticker = time.NewTicker(interval)
+	b.runMu.Lock()
+	if b.started {
+		b.runMu.Unlock()
+		return
+	}
+	b.started = true
+	doneCh := make(chan struct{})
+	b.doneCh = doneCh
+	b.runMu.Unlock()
+
+	ticker := time.NewTicker(interval)
 	go func() {
+		defer close(doneCh)
+		defer ticker.Stop()
 		for {
 			select {
-			case <-b.ticker.C:
+			case <-ticker.C:
 				b.flush(ctx)
 			case <-b.stopCh:
-				b.ticker.Stop()
-				b.flush(ctx)
+				finalCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				b.flush(finalCtx)
+				cancel()
 				return
 			case <-ctx.Done():
-				b.ticker.Stop()
-				b.flush(ctx)
+				finalCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				b.flush(finalCtx)
+				cancel()
 				return
 			}
 		}
 	}()
 }
 
-// flush performs an atomic swap: lock -> swap pending -> unlock -> store.FlushAtomic.
-// On error, deltas are re-queued into the buffer additively.
+// flush performs an atomic swap: flushMu.Lock -> swap pending under mu ->
+// store.FlushAtomic. On error, deltas are re-queued into the buffer additively.
 func (b *Buffer) flush(ctx context.Context) {
+	b.flushMu.Lock()
+	defer b.flushMu.Unlock()
+
 	b.mu.Lock()
 	toFlush := b.pending
 	b.pending = make(map[FlushKey]*bufferEntry)
@@ -119,7 +149,7 @@ func (b *Buffer) flush(ctx context.Context) {
 		return
 	}
 
-	batch := make(map[FlushKey]*FlushDelta)
+	batch := make(map[FlushKey]*FlushDelta, len(toFlush))
 	for key, entry := range toFlush {
 		batch[key] = &FlushDelta{
 			CountDelta: entry.countDelta,
@@ -127,7 +157,7 @@ func (b *Buffer) flush(ctx context.Context) {
 			LastSeen:   entry.lastSeen,
 		}
 	}
-	dailyBatch := make(map[string]map[FlushKey]*FlushDelta)
+	dailyBatch := make(map[string]map[FlushKey]*FlushDelta, len(toFlushDaily))
 	for day, dayMap := range toFlushDaily {
 		db := make(map[FlushKey]*FlushDelta, len(dayMap))
 		for key, de := range dayMap {
@@ -177,11 +207,16 @@ func (b *Buffer) flush(ctx context.Context) {
 	}
 }
 
-// Stop инициирует завершение горутины сброса с финальным сбросом.
+// Stop инициирует завершение горутины сброса с финальным сбросом и ждёт её выхода.
 func (b *Buffer) Stop() {
-	select {
-	case b.stopCh <- struct{}{}:
-	default:
+	b.stopOnce.Do(func() {
+		close(b.stopCh)
+	})
+	b.runMu.Lock()
+	doneCh := b.doneCh
+	b.runMu.Unlock()
+	if doneCh != nil {
+		<-doneCh
 	}
 }
 
@@ -192,6 +227,9 @@ func (b *Buffer) Flush() {
 
 // GetMerged возвращает данные пользователя из БД с наложением текущих значений буфера.
 func (b *Buffer) GetMerged(ctx context.Context, userID, absChatID int64) (*Stats, error) {
+	b.flushMu.RLock()
+	defer b.flushMu.RUnlock()
+
 	dbStats, err := b.store.Get(ctx, userID, absChatID)
 	if err != nil && err != ErrNotFound {
 		return nil, err
@@ -199,7 +237,12 @@ func (b *Buffer) GetMerged(ctx context.Context, userID, absChatID int64) (*Stats
 
 	b.mu.Lock()
 	key := FlushKey{UserID: userID, AbsChatID: absChatID}
-	entry, exists := b.pending[key]
+	var entryCopy bufferEntry
+	exists := false
+	if entry, ok := b.pending[key]; ok {
+		entryCopy = *entry
+		exists = true
+	}
 	b.mu.Unlock()
 
 	if dbStats == nil && !exists {
@@ -210,18 +253,18 @@ func (b *Buffer) GetMerged(ctx context.Context, userID, absChatID int64) (*Stats
 		dbStats = &Stats{
 			UserID:    userID,
 			ChatID:    absChatID,
-			FirstSeen: entry.firstSeen,
-			LastSeen:  entry.lastSeen,
+			FirstSeen: entryCopy.firstSeen,
+			LastSeen:  entryCopy.lastSeen,
 		}
 	}
 
 	if exists {
-		dbStats.MessageCount += entry.countDelta
-		if entry.firstSeen.Before(dbStats.FirstSeen) {
-			dbStats.FirstSeen = entry.firstSeen
+		dbStats.MessageCount += entryCopy.countDelta
+		if entryCopy.firstSeen.Before(dbStats.FirstSeen) {
+			dbStats.FirstSeen = entryCopy.firstSeen
 		}
-		if entry.lastSeen.After(dbStats.LastSeen) {
-			dbStats.LastSeen = entry.lastSeen
+		if entryCopy.lastSeen.After(dbStats.LastSeen) {
+			dbStats.LastSeen = entryCopy.lastSeen
 		}
 	}
 
@@ -230,13 +273,16 @@ func (b *Buffer) GetMerged(ctx context.Context, userID, absChatID int64) (*Stats
 
 // ListMergedByChat возвращает все записи статистики для чата с наложением буфера.
 func (b *Buffer) ListMergedByChat(ctx context.Context, absChatID int64) ([]Stats, error) {
+	b.flushMu.RLock()
+	defer b.flushMu.RUnlock()
+
 	dbStats, err := b.store.ListByChat(ctx, absChatID)
 	if err != nil {
 		return nil, err
 	}
 
 	b.mu.Lock()
-	mergeMap := make(map[int64]*Stats)
+	mergeMap := make(map[int64]*Stats, len(dbStats))
 	for i := range dbStats {
 		userID := dbStats[i].UserID
 		mergeMap[userID] = &dbStats[i]
@@ -277,8 +323,10 @@ func (b *Buffer) ListMergedByChat(ctx context.Context, absChatID int64) ([]Stats
 // за текущий день по Europe/Moscow, читая durable daily данные из БД
 // и объединяя с незаписанными daily дельтами из буфера.
 func (b *Buffer) GetTodayByChat(ctx context.Context, absChatID int64) (totalMsgs, activeUsers int64) {
-	moscow, _ := time.LoadLocation("Europe/Moscow")
-	todayStr := time.Now().In(moscow).Format("2006-01-02")
+	b.flushMu.RLock()
+	defer b.flushMu.RUnlock()
+
+	todayStr := time.Now().In(moscowTZ).Format("2006-01-02")
 
 	seen := make(map[int64]bool)
 

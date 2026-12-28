@@ -2,11 +2,14 @@ package guess
 
 import (
 	"context"
+	"math/rand"
 	"sort"
 	"sync"
 	"testing"
 	"time"
 )
+
+func newTestRand(seed int64) *rand.Rand { return rand.New(rand.NewSource(seed)) }
 
 // memStore is a tiny in-memory Store for tests.
 type memStore struct {
@@ -308,4 +311,26 @@ func TestTopOrdersByWinsThenEarliest(t *testing.T) {
 	if len(top) != 2 || top[0].UserID != 200 || top[0].Wins != 2 || top[1].UserID != 300 {
 		t.Errorf("leaderboard order wrong: %+v", top)
 	}
+}
+
+func TestConcurrentStartAndGuessNoRace(t *testing.T) {
+	store := newMemStore()
+	// Real non-thread-safe math/rand.Rand shared across concurrent chats,
+	// matching cmd/bidlobot/games.go wiring.
+	rng := newTestRand(42)
+	svc := NewService(store, rng, nil)
+	ctx := context.Background()
+
+	var wg sync.WaitGroup
+	for c := int64(1); c <= 8; c++ {
+		wg.Add(1)
+		go func(chatID int64) {
+			defer wg.Done()
+			for i := 0; i < 20; i++ {
+				_, _ = svc.Start(ctx, chatID, time.Now())
+				_, _ = svc.Guess(ctx, chatID, (i%Max)+1, 100+chatID, "u", "U", time.Now())
+			}
+		}(c)
+	}
+	wg.Wait()
 }

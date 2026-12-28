@@ -2,14 +2,14 @@
 id: "05"
 title: "Fix domain and games concurrency, injection, subprocess and logic bugs"
 priority: "P0"
-status: "pending"
+status: done
 depends_on: ["G4"]
 gate_out: "G5"
 tz: ["FR-02", "FR-03", "FR-04", "FR-05", "FR-06", "FR-07", "FR-12", "FR-13", "FR-14", "NFR-01", "NFR-02", "NFR-03"]
 scenarios: ["scenarios/04-domain-games.feature"]
 contracts: ["docs/contracts/audit_findings.md"]
-files: ["internal/domain/stats/buffer.go", "internal/domain/stats/handler.go", "internal/domain/stats/service.go", "internal/domain/monthstats/buffer.go", "internal/domain/monthstats/service.go", "internal/domain/summarize/pi_runner.go", "internal/domain/summarize/prompt.go", "internal/domain/summarize/buffer.go", "internal/domain/summarize/service.go", "internal/domain/membership/service.go", "internal/domain/captcha/service.go", "internal/domain/referral/match.go", "internal/domain/birthday/service.go", "internal/domain/reputation/domain_test.go", "internal/games/guess/service.go", "internal/games/hangman/service.go", "internal/games/dice/service.go", "internal/games/quiz/store.go", "internal/games/battle/battle.go"]
-verify: ["GOMAXPROCS=1 nice -n 19 go test -p 1 -race -count=1 ./internal/domain/... ./internal/games/..."]
+files: ["internal/domain/stats/buffer.go", "internal/domain/stats/handler.go", "internal/domain/stats/service.go", "internal/domain/monthstats/buffer.go", "internal/domain/monthstats/service.go", "internal/domain/summarize/pi_runner.go", "internal/domain/summarize/prompt.go", "internal/domain/summarize/buffer.go", "internal/domain/summarize/service.go", "internal/storage/membership_repo.go", "internal/domain/captcha/challenge.go", "internal/domain/captcha/service.go", "internal/domain/referral/match.go", "internal/domain/birthday/service.go", "internal/domain/reputation/domain_test.go", "internal/games/guess/service.go", "internal/games/hangman/service.go", "internal/games/dice/service.go", "internal/games/quiz/store.go", "internal/games/battle/battle.go", "internal/bot/games_quiz.go", "internal/bot/games_battle.go", "internal/bot/games_trivia.go"]
+verify: ["GOMAXPROCS=1 nice -n 19 go test -p 1 -race -count=1 ./internal/domain/... ./internal/games/... ./internal/storage/... ./internal/bot/..."]
 ---
 
 Basis: FR-02..FR-07, FR-12..FR-14, NFR-01..NFR-03 (audit findings D1..D14).
@@ -30,4 +30,5 @@ Basis: FR-02..FR-07, FR-12..FR-14, NFR-01..NFR-03 (audit findings D1..D14).
 
 ## Verification evidence
 
-Pending
+
+- gofmt + go vet + go build + go test -p 1 -race -count=1 ./internal/domain/... ./internal/games/... ./internal/storage/... ./internal/bot/... | all packages pass, 0 races, D1..D8+D11..D14 fixed and verified | dead cleanup/gracekick removal deferred to 06

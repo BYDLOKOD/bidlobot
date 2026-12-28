@@ -161,11 +161,11 @@ func TestBattleHandlerRegistersMessageIDs(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Stub assigned 200 (header), 201 (left side), 202 (right side)
-	left, side, ok := registry.LookupByMessageID(201)
+	left, side, ok := registry.LookupByMessageID(1001234567890, 201)
 	if !ok || side != battle.SideLeft {
 		t.Errorf("left lookup failed: %v %v", side, ok)
 	}
-	right, side, ok := registry.LookupByMessageID(202)
+	right, side, ok := registry.LookupByMessageID(1001234567890, 202)
 	if !ok || side != battle.SideRight {
 		t.Errorf("right lookup failed: %v %v", side, ok)
 	}
@@ -385,6 +385,21 @@ func TestBattleHandlerOverlongLabelsRejected(t *testing.T) {
 	}
 	if registry.Active() != 0 {
 		t.Errorf("must not register over-long battle, got %d", registry.Active())
+	}
+}
+
+func TestBattleHandlerAcceptsCyrillicLabelsWithinRuneLimit(t *testing.T) {
+	h, bot, _, registry, _ := newBattleHandlerForTest()
+	// 20 Cyrillic runes = 40 UTF-8 bytes, well within 32-rune MaxLabelLen.
+	cyr := "ПрограммированиеГоЛа"
+	if err := h.HandleBattle(nil, newBattleMessage("/battle "+cyr+" Rust")); err != nil {
+		t.Fatal(err)
+	}
+	if len(bot.Sent) != 3 {
+		t.Fatalf("expected 3 battle messages for valid 20-rune Cyrillic label, got %d (%q)", len(bot.Sent), bot.Sent[0].Text)
+	}
+	if registry.Active() != 1 {
+		t.Fatalf("expected 1 active battle, got %d", registry.Active())
 	}
 }
 

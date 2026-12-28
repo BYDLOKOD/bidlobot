@@ -4,7 +4,9 @@ import (
 	"context"
 	"math/rand"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/mymmrac/telego"
 
@@ -42,7 +44,8 @@ func triviaSnapshot(a *activeTrivias) map[int64]*activeTrivia {
 	defer a.mu.Unlock()
 	out := make(map[int64]*activeTrivia, len(a.byMsg))
 	for k, v := range a.byMsg {
-		out[k] = v
+		cp := cloneActiveTrivia(v)
+		out[k.messageID] = &cp
 	}
 	return out
 }
@@ -254,5 +257,58 @@ func TestTriviaHandlerIgnoresBotAndNilFrom(t *testing.T) {
 	}
 	if len(bot.Sent) != 0 {
 		t.Errorf("bot/nil sender must be ignored, got %d sends", len(bot.Sent))
+	}
+}
+
+func TestActiveTriviasChatIsolationRaceAndEviction(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	a := newActiveTrivias()
+	a.now = func() time.Time { return now }
+	a.cap = 3
+	a.ttl = time.Hour
+
+	a.register(&activeTrivia{MessageID: 42, AbsChatID: 1, TriviaIdx: 0, CorrectIdx: 1, Options: []string{"a", "b"}, StartedAt: now})
+	a.register(&activeTrivia{MessageID: 42, AbsChatID: 2, TriviaIdx: 0, CorrectIdx: 0, Options: []string{"a", "b"}, StartedAt: now})
+
+	// Chat 2 solving message 42 must not solve chat 1's message 42.
+	if !a.markSolved(2, 42, 900, "@chat2") {
+		t.Fatal("chat 2 solver should win chat 2 trivia")
+	}
+	q1 := a.get(1, 42)
+	if q1 == nil || q1.WinnerID != 0 {
+		t.Fatalf("chat 1 trivia must remain unsolved, got %+v", q1)
+	}
+
+	// Concurrent get + WinnerID/WinnerName read + markSolved must be race-free.
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 200; i++ {
+			if q := a.get(1, 42); q != nil {
+				_ = q.WinnerID
+				_ = q.WinnerName
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 200; i++ {
+			a.markSolved(1, 42, int64(i+1), "@racer")
+		}
+	}()
+	wg.Wait()
+
+	// Cap eviction (cap=3): adding 2 more evicts oldest.
+	a.register(&activeTrivia{MessageID: 43, AbsChatID: 1, StartedAt: now.Add(time.Minute)})
+	a.register(&activeTrivia{MessageID: 44, AbsChatID: 1, StartedAt: now.Add(2 * time.Minute)})
+	if a.active() != 3 {
+		t.Fatalf("expected cap=3, got %d", a.active())
+	}
+
+	// TTL eviction.
+	now = now.Add(2 * time.Hour)
+	if a.active() != 0 {
+		t.Fatalf("expected expired trivias evicted, got %d", a.active())
 	}
 }

@@ -191,8 +191,9 @@ func (h *QuizHandler) dispatchCallback(ctx context.Context, query telego.Callbac
 		return quizCallbackResponse{Toast: "Сообщение недоступно."}
 	}
 	msgID := int64(query.Message.GetMessageID())
+	absChatID := storage.AbsChatID(query.Message.GetChat().ID)
 
-	q := h.active.Get(msgID)
+	q := h.active.Get(absChatID, msgID)
 	if q == nil {
 		return quizCallbackResponse{Toast: "Квиз больше не активен."}
 	}
@@ -222,7 +223,7 @@ func (h *QuizHandler) dispatchCallback(ctx context.Context, query telego.Callbac
 	}
 
 	// Correct: race to be first.
-	if !h.active.MarkSolved(msgID, user.ID, display) {
+	if !h.active.MarkSolved(absChatID, msgID, user.ID, display) {
 		return quizCallbackResponse{Toast: "Уже разгадано."}
 	}
 
@@ -244,7 +245,7 @@ func (h *QuizHandler) dispatchCallback(ctx context.Context, query telego.Callbac
 		// Still announce the win even if leaderboard write failed.
 	}
 
-	h.active.Forget(msgID)
+	h.active.Forget(absChatID, msgID)
 
 	body := fmt.Sprintf(
 		"%s\n\n✅ Первым угадал %s - это %s.",

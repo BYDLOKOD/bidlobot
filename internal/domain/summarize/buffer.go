@@ -38,7 +38,8 @@ const (
 )
 
 type ring struct {
-	entries    []Entry // chronological, oldest at index 0
+	entries    []Entry // chronological, active entries live in entries[head:]
+	head       int
 	bytes      int
 	lastRecord time.Time // for cross-chat LRU eviction
 }
@@ -93,19 +94,23 @@ func (b *Buffer) Record(absChatID int64, e Entry) {
 	r.bytes += len(e.Text)
 	r.lastRecord = time.Now()
 
-	for len(r.entries) > b.maxPerChat || (r.bytes > b.maxBytesChat && len(r.entries) > 1) {
-		r.bytes -= len(r.entries[0].Text)
+	for len(r.entries)-r.head > b.maxPerChat || (r.bytes > b.maxBytesChat && len(r.entries)-r.head > 1) {
+		r.bytes -= len(r.entries[r.head].Text)
 		if r.bytes < 0 {
 			r.bytes = 0
 		}
-		r.entries = r.entries[1:]
+		// Zero evicted slot so message strings are immediately GC-eligible.
+		r.entries[r.head] = Entry{}
+		r.head++
 	}
-	// Reclaim the backing array periodically so a long-lived high-churn
-	// chat does not pin an ever-growing slice header offset.
-	if len(r.entries) > 0 && cap(r.entries) > 4*b.maxPerChat {
-		compact := make([]Entry, len(r.entries))
-		copy(compact, r.entries)
-		r.entries = compact
+	// Compact in place once the dead prefix grows large enough, keeping the
+	// backing array bounded without reallocating on every churn cycle.
+	active := len(r.entries) - r.head
+	if r.head > 0 && (r.head >= b.maxPerChat || r.head*2 >= len(r.entries)) {
+		copy(r.entries, r.entries[r.head:])
+		clear(r.entries[active:])
+		r.entries = r.entries[:active]
+		r.head = 0
 	}
 }
 
@@ -117,15 +122,19 @@ func (b *Buffer) Window(absChatID int64, n int) ([]Entry, int) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	r := b.chats[absChatID]
-	if r == nil || len(r.entries) == 0 {
+	if r == nil {
 		return nil, 0
 	}
-	total := len(r.entries)
+	active := r.entries[r.head:]
+	total := len(active)
+	if total == 0 {
+		return nil, 0
+	}
 	if n <= 0 || n > total {
 		n = total
 	}
 	out := make([]Entry, n)
-	copy(out, r.entries[total-n:])
+	copy(out, active[total-n:])
 	return out, total
 }
 

@@ -10,6 +10,8 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"syscall"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -32,6 +34,27 @@ type Runner interface {
 
 type execRunner struct{}
 
+// filteredEnv strips bot and media-pipeline secrets so the external OMP
+// subprocess never sees Telegram bot tokens, owner IDs, or Instagram proxy/cookies.
+func filteredEnv(env []string) []string {
+	out := make([]string, 0, len(env))
+	for _, kv := range env {
+		name, _, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		upper := strings.ToUpper(name)
+		switch {
+		case upper == "TG_BOT_TOKEN",
+			upper == "BOT_OWNER_ID",
+			strings.HasPrefix(upper, "INSTAGRAM_"):
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
+}
+
 func (execRunner) Run(ctx context.Context, binary string, args []string, stdin string) (Completion, error) {
 	fd, err := unix.MemfdCreate("bidlobot-summarize", unix.MFD_CLOEXEC)
 	if err != nil {
@@ -46,9 +69,25 @@ func (execRunner) Run(ctx context.Context, binary string, args []string, stdin s
 		return Completion{}, err
 	}
 
-	args = append(args, "@/proc/self/fd/3")
-	cmd := exec.CommandContext(ctx, binary, args...)
+	runArgs := make([]string, len(args)+1)
+	copy(runArgs, args)
+	runArgs[len(args)] = "@/proc/self/fd/3"
+
+	cmd := exec.CommandContext(ctx, binary, runArgs...)
+	cmd.Env = filteredEnv(os.Environ())
 	cmd.ExtraFiles = []*os.File{prompt}
+	// Put the child in its own process group so context cancellation or
+	// parse failure kills the entire tree (including any grandchild that
+	// inherited stdout) rather than hanging on EOF.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process != nil {
+			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
+		return nil
+	}
+	cmd.WaitDelay = 2 * time.Second
+
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return Completion{}, err
@@ -63,9 +102,12 @@ func (execRunner) Run(ctx context.Context, binary string, args []string, stdin s
 	}
 	completion, parseErr := parseOMPJSON(stdout)
 	if parseErr != nil {
-		// Stop a malformed or oversized producer immediately. Waiting
-		// without killing could deadlock once its stdout pipe fills.
-		_ = cmd.Process.Kill()
+		// Stop a malformed or oversized producer and its process group
+		// immediately. Waiting without killing could deadlock once its
+		// stdout pipe fills.
+		if cmd.Process != nil {
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
 		_ = cmd.Wait()
 		return Completion{}, parseErr
 	}

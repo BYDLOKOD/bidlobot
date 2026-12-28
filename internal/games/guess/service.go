@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -31,6 +32,7 @@ type GuessOutcome struct {
 // does not parse Telegram messages; the handler extracts the numeric
 // argument and the user identity.
 type Service struct {
+	mu    sync.Mutex
 	store Store
 	rnd   Rand
 	log   *slog.Logger
@@ -83,6 +85,9 @@ func (s *Service) Start(ctx context.Context, absChatID int64, now time.Time) (*S
 		now = now.UTC()
 	}
 
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	existing, err := s.store.GetRound(ctx, absChatID)
 	if err != nil && err != ErrNotFound {
 		return nil, fmt.Errorf("guess: load round: %w", err)
@@ -134,6 +139,9 @@ func (s *Service) Guess(ctx context.Context, absChatID int64, value int, userID 
 	} else {
 		now = now.UTC()
 	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
 	round, err := s.store.GetRound(ctx, absChatID)
 	if err == ErrNotFound {

@@ -338,3 +338,22 @@ func TestIsSingleLetter(t *testing.T) {
 		}
 	}
 }
+
+func TestConcurrentStartAndGuessNoRace(t *testing.T) {
+	store := newMemStore()
+	svc := NewService(store, rand.New(rand.NewSource(99)), nil)
+	ctx := context.Background()
+
+	var wg sync.WaitGroup
+	for c := int64(1); c <= 8; c++ {
+		wg.Add(1)
+		go func(chatID int64) {
+			defer wg.Done()
+			for i := 0; i < 20; i++ {
+				_, _ = svc.Start(ctx, chatID, time.Now())
+				_, _ = svc.Guess(ctx, chatID, string(rune('a'+(i%26))))
+			}
+		}(c)
+	}
+	wg.Wait()
+}

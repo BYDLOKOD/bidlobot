@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/mymmrac/telego"
 	th "github.com/mymmrac/telego/telegohandler"
@@ -81,7 +82,7 @@ func (h *BattleHandler) HandleBattle(_ *th.Context, msg telego.Message) error {
 	if !ok {
 		return h.replyText(msg.Chat.ID, msg.MessageID, battleHintMessage())
 	}
-	if len(left) > battle.MaxLabelLen || len(right) > battle.MaxLabelLen {
+	if utf8.RuneCountInString(left) > battle.MaxLabelLen || utf8.RuneCountInString(right) > battle.MaxLabelLen {
 		return h.replyText(msg.Chat.ID, msg.MessageID,
 			fmt.Sprintf("Стороны слишком длинные (максимум %d символов на каждую).", battle.MaxLabelLen))
 	}
@@ -187,11 +188,12 @@ func (h *BattleHandler) ObserveReaction(_ *th.Context, reaction telego.MessageRe
 		// Reaction removed - no decrement, no other side effect.
 		return nil
 	}
-	b, side, ok := h.registry.LookupByMessageID(reaction.MessageID)
+	absChatID := storage.AbsChatID(reaction.Chat.ID)
+	b, side, ok := h.registry.LookupByMessageID(absChatID, reaction.MessageID)
 	if !ok {
 		return nil
 	}
-	if storage.AbsChatID(reaction.Chat.ID) != b.AbsChatID {
+	if absChatID != b.AbsChatID {
 		return nil
 	}
 	now := h.clock.Now()

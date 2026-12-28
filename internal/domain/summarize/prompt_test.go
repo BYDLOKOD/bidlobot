@@ -132,3 +132,28 @@ func TestBuildPrompt_RelevanceWeightedInstructions(t *testing.T) {
 		t.Fatalf("transcript must declare retained message count: %q", res.Transcript)
 	}
 }
+
+func TestBuildPrompt_UsesMoscowTimeAndBudgetsQuestions(t *testing.T) {
+	// 12:00 UTC == 15:00 MSK.
+	ts := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	entries := []Entry{
+		{MsgID: 1, UserID: 1, Name: "u1", TS: ts, Text: "first message text"},
+		{MsgID: 2, UserID: 2, Name: "u2", TS: ts.Add(time.Minute), Text: "second message text"},
+	}
+	res, ok := BuildPrompt(entries, 2, 2, 100000, "")
+	if !ok {
+		t.Fatal("expected ok")
+	}
+	if !strings.Contains(res.Transcript, "[15:00]") {
+		t.Fatalf("expected MSK timestamp [15:00], got:\n%s", res.Transcript)
+	}
+
+	// Budget large enough for 2 entries without questions, but adding a
+	// long questions block must push entry 1 out so EstTokens accounts for questions.
+	q := strings.Repeat("вопрос ", 40)
+	resNoQ, _ := BuildPrompt(entries, 2, 2, 100000, "")
+	resWithQ, _ := BuildPrompt(entries, 2, 2, resNoQ.EstTokens+5, q)
+	if resWithQ.Included >= 2 {
+		t.Fatalf("expected long questions to reduce included messages below 2, got %d", resWithQ.Included)
+	}
+}

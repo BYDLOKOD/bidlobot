@@ -92,8 +92,13 @@ func (s *Service) Run(ctx context.Context) {
 		s.RunOnce(ctx, now)
 	}
 	for {
-		next := nextRun(s.now().In(moscow))
-		timer := time.NewTimer(time.Until(next))
+		cur := s.now().In(moscow)
+		next := nextRun(cur)
+		wait := next.Sub(cur)
+		if wait < 0 {
+			wait = 0
+		}
+		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
@@ -218,11 +223,11 @@ func displayName(m membership.Member) string {
 	// private address-book label, not the user's own profile name
 	// (docs/llm/30_stats.md). Never publish it; fall back to the
 	// neutral label until a live event supplies a real name.
-	if m.KnownVia != membership.SourceImport && m.FirstName != "" {
-		return html.EscapeString(m.FirstName)
+	if fn := strings.TrimSpace(m.FirstName); m.KnownVia != membership.SourceImport && fn != "" {
+		return html.EscapeString(fn)
 	}
-	if m.Username != "" {
-		return html.EscapeString(m.Username)
+	if un := strings.TrimSpace(m.Username); un != "" {
+		return html.EscapeString(un)
 	}
 	return "именинник"
 }
@@ -248,9 +253,11 @@ func (s *Service) sendChunk(ctx context.Context, absChatID int64, day string, ch
 		if err := s.markers.MarkGreeted(ctx, absChatID, c.userID, day, now); err != nil {
 			s.log.Warn("birthday: mark greeted failed",
 				"chat_id", absChatID, "user_id", c.userID, "error", err)
+			rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			for i := range marked {
-				_ = s.markers.ClearGreeted(ctx, absChatID, chunk[i].userID, day)
+				_ = s.markers.ClearGreeted(rbCtx, absChatID, chunk[i].userID, day)
 			}
+			cancel()
 			return false
 		}
 		marked++
@@ -262,12 +269,14 @@ func (s *Service) sendChunk(ctx context.Context, absChatID int64, day string, ch
 		ParseMode: telego.ModeHTML,
 	}); err != nil {
 		s.log.Warn("birthday: send failed", "chat_id", absChatID, "error", err)
+		rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		for _, c := range chunk {
-			if cerr := s.markers.ClearGreeted(ctx, absChatID, c.userID, day); cerr != nil {
+			if cerr := s.markers.ClearGreeted(rbCtx, absChatID, c.userID, day); cerr != nil {
 				s.log.Warn("birthday: clear marker failed",
 					"chat_id", absChatID, "user_id", c.userID, "error", cerr)
 			}
 		}
+		cancel()
 		return false
 	}
 	return true
