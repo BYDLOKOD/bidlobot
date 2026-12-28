@@ -8,15 +8,15 @@ gate_out: "G9"
 tz: ["FR-17", "FR-18", "NFR-03", "NFR-04", "NFR-05"]
 scenarios: ["scenarios/07-ci-deploy-docs.feature"]
 contracts: ["docs/contracts/audit_findings.md", "docs/contracts/judge_manifest.md"]
-files: [".github/workflows/ci.yml", ".github/workflows/publish.yml", "Dockerfile", "deploy/backup.sh", "scripts/backup.sh", "deploy/env.example", ".env.example", ".omp/skills/bidlobot-deploy/scripts/deploy.sh", ".omp/skills/bidlobot-deploy/scripts/status.sh", "docs/llm/validate.sh", "docs/llm/56_tiktok_repost.md", "README.md", "CLAUDE.md"]
-verify: ["bash docs/llm/validate.sh", "shellcheck deploy/backup.sh scripts/backup.sh docs/llm/validate.sh .omp/skills/bidlobot-deploy/scripts/deploy.sh .omp/skills/bidlobot-deploy/scripts/status.sh"]
+files: [".github/workflows/ci.yml", ".github/workflows/publish.yml", "Dockerfile", "deploy/backup.sh", "deploy/env.example", ".env.example", "docs/llm/validate.sh", "docs/llm/56_tiktok_repost.md", "docs/llm/70_deployment.md", "README.md", "CLAUDE.md"]
+verify: ["bash docs/llm/validate.sh", "shellcheck deploy/backup.sh docs/llm/validate.sh"]
 ---
 
 Basis: FR-17, FR-18, NFR-03..NFR-05 (audit findings O1..O4).
 
 ## Outcome
 
-Закреплены все SHA в CI, добавлена сериализация и `-race` в `publish.yml`, укреплён `Dockerfile`, добавлен `trap` и безопасная ротация в `backup.sh`, исправлен `shellcheck` во всех скриптах (с сохранением локальной правки владельца `deepseek.com/default/key`), исправлен `docs/llm/validate.sh` и синхронизированы `README.md`, `CLAUDE.md`, `env.example` и все спецификации `docs/llm/*` до 0 ошибок и 0 stale.
+Закреплены все SHA в CI, добавлена сериализация и `-race` в `publish.yml`, укреплён `Dockerfile`, добавлен `trap` и безопасная ротация в `deploy/backup.sh`, удалены мёртвые скрипты (`scripts/backup.sh`, VM100 `deploy.sh`/`status.sh`), исправлен `docs/llm/validate.sh` и синхронизированы `README.md`, `CLAUDE.md`, `env.example` и все спецификации `docs/llm/*` (с сохранением правки `deepseek.com/default/key` в `70_deployment.md`) до 0 ошибок и 0 stale.
 
 ## Subtasks
 

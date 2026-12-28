@@ -9,7 +9,7 @@
 Целевые слои:
 - `cmd/bidlobot/` — точка входа, разбор и валидация конфигурации (`--version`, `--check-config`), связывание сервисов и graceful shutdown.
 - `internal/bot/` — маршрутизация обновлений, middleware-цепочка (recover, inFlight, logging, наблюдатели, контент-фильтры), команды, inline-меню, фоновые циклы и HTTP-пробы (`/health`, `/livez`, `/version`).
-- `internal/domain/` — доменная логика (`membership`, `stats`, `monthstats`, `reputation`, `referral`, `summarize`, `captcha`, `birthday`, а также idle-контур `cleanup`/`gracekick`).
+- `internal/domain/` — доменная логика (`membership`, `stats`, `monthstats`, `reputation`, `referral`, `summarize`, `captcha`, `birthday`).
 - `internal/games/` — мини-игры (`battle`, `dice`, `duel`, `guess`, `hangman`, `quiz`/`trivia`).
 - `internal/shared/` — кэш администраторов, форматирование/экранирование, ссылки, panic-safe запуск горутин, `ratelimit`, `retry`, `tgclient`.
 - `internal/storage/` — репозитории `bbolt`, схема ключей и транзакционная миграция `MigrateChatID`.
@@ -50,7 +50,7 @@
 |---|---|---|
 | NFR-01 | Производительность и ресурсы | Обработка обновлений p95 < 100 мс; память < 100 МБ при 50 чатах (лимит контейнера 256 МБ); исходящая частота <= 15 сообщ/мин на чат; ограниченные размеры всех in-memory карт/кэшей; отсутствие утечек горутин, временных директорий, файловых дескрипторов и процессов. |
 | NFR-02 | Конкурентность и отказоустойчивость | `go test -race ./...` завершается с 0 гонок; паники в обработчиках и фоновых горутинах перехватываются без падения процесса; graceful shutdown завершает или отменяет всех писателей БД до `store.Close()` без deadlock (`HealthServer.Stop` и др.). |
-| NFR-03 | Безопасность, авторизация и приватность | Fail-closed авторизация и защита от IDOR на всех командах и callback; защита от SSRF, инъекции аргументов внешних CLI (`yt-dlp`, `ffmpeg`, `ffprobe`, `omp`) и HTML/Markdown-инъекций; запрет упоминаний третьих лиц (`@`/`tg://user`, кроме дня рождения и idle-gracekick); отсутствие секретов в логах; закреплённые SHA в GitHub Actions. |
+| NFR-03 | Безопасность, авторизация и приватность | Fail-closed авторизация и защита от IDOR на всех командах и callback; защита от SSRF, инъекции аргументов внешних CLI (`yt-dlp`, `ffmpeg`, `ffprobe`, `omp`) и HTML/Markdown-инъекций; запрет упоминаний третьих лиц (`@`/`tg://user`, кроме дня рождения и капчи); отсутствие секретов в логах; закреплённые SHA в GitHub Actions. |
 | NFR-04 | Целостность скоупа и анти-театр | Полное отсутствие возврата удалённой модерации/GLM/профилей/xshot и рекламных текстов модерации; отсутствие мёртвых/сиротских артефактов; `todo.py validate == 0`, `todo.py audit-links == 0`, `docs/llm/validate.sh == 0`. |
 | NFR-05 | Эксплуатация и CI/CD | Единый сервис `bot` в `docker-compose.yml`, non-root + `tini`, безопасный backup с гарантированным перезапуском при ошибке, чистый `shellcheck` и `go vet`, синхронизированные `README.md`, `CLAUDE.md`, `docs/llm/*` и `env.example`. |
 
@@ -60,3 +60,10 @@
 - Матрица соответствия кода требованиям (`Function -> TZ -> Status -> Disposition`) зафиксирована в `docs/contracts/function_map.md`.
 - Все подтверждённые баги аудита зафиксированы в `docs/contracts/audit_findings.md` и закрываются через TDD (сначала падающий тест на bad path), whole-class sweep и независимое ревью (Step 8).
 - Выпуск выполняется только после прохождения всех `RETRO` и `WAVE-EXIT` ворот, слияния `--no-ff` ветки `audit/rdd-migration-and-full-audit` в `master`, повторной верификации на `master` и `git push origin master`.
+
+## 6. Дополнение от 2026-12-29 (директива владельца о вычистке мёртвого кода)
+
+По прямому указанию владельца в дополнение к границам раздела 2 подлежит полному удалению весь неиспользуемый код без продуктовых триггеров:
+- пакеты `internal/domain/cleanup`, `internal/domain/gracekick`, `internal/storage/gracekick_repo*`, поля конфигурации `CLEANUP_*`, wiring `App.AttachDailyCleanup` и мёртвые константы `ErrSummarizeAuth`/`Quota`/`RateLimited`/`TooLong` (задача 06);
+- неиспользуемое поле `summarize.Config.MaxOutputTokens` / `Service.maxOutput` (задача 05);
+- дублирующий скрипт `scripts/backup.sh` и устаревшие VM100-скрипты `.omp/skills/bidlobot-deploy/scripts/{deploy,status}.sh` с сохранением правки `deepseek.com/default/key` в `docs/llm/70_deployment.md` (задача 09).

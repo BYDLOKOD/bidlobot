@@ -23,7 +23,7 @@ Feature: Bot core routing, lifecycle, authorization, menus and configuration
 
   @bad @P0
   Scenario: Invalid config env vars silently fall back or inline HTML breaks queries
-    Given CLEANUP_DAILY_BATCH=0, invalid CAPTCHA_ENABLED=ture, or inline query containing "<" and ">"
+    Given invalid CAPTCHA_ENABLED=ture or BIRTHDAY_ENABLED=maybe, empty PI_MODEL, or inline query containing "<" and ">"
     When Config.Validate or InlineService.Handler runs
     Then Config.Validate rejects malformed env values and InlineService emits plain-text command results without HTML parse errors
     And invariant: --check-config fails closed on invalid inputs and inline menus enforce auth and safe formatting

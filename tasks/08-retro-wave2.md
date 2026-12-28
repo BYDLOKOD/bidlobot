@@ -16,7 +16,7 @@ Basis: FR-18, NFR-01..NFR-04 (BP-08 blocking Wave 2 RETRO).
 
 ## Outcome
 
-Проведён блокирующий аудит Wave 2: полный прогон `-race` и покрытия по всем 25 пакетам, проверка производительности горячих путей (`stats.Buffer.Increment` без `LoadLocation`, `ratelimit`, `AdminCache`), сверка отсутствия регрессий и соблюдения всех инвариантов безопасности перед Wave 3.
+Проведён блокирующий аудит Wave 2: полный прогон `-race` и покрытия по всем активным пакетам (23 после удаления мёртвых `cleanup`/`gracekick`), проверка производительности горячих путей (`stats.Buffer.Increment` без `LoadLocation`, `ratelimit`, `AdminCache`), сверка отсутствия регрессий и соблюдения всех инвариантов безопасности перед Wave 3.
 
 ## Subtasks
 
@@ -25,7 +25,7 @@ Basis: FR-18, NFR-01..NFR-04 (BP-08 blocking Wave 2 RETRO).
 
 ## Exit gate
 
-Все 25 пакетов зелёные под `go test -race`, `go vet` == 0, `gofmt` чист, `todo.py validate` == 0.
+Все активные пакеты (`go list ./...`, 23 пакета) зелёные под `go test -race`, `go vet` == 0, `gofmt` чист, `todo.py validate` == 0.
 
 ## Verification evidence
 

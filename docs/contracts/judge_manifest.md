@@ -24,7 +24,7 @@
 5. `bash docs/llm/validate.sh` — `0 error(s)`.
 6. `python3 /home/veschin/.gemini/config/skills/rdd/scripts/todo.py --root . validate` — `exit 0`.
 7. `python3 /home/veschin/.gemini/config/skills/rdd/scripts/todo.py --root . audit-links` — `exit 0`.
-8. `shellcheck deploy/backup.sh scripts/backup.sh docs/llm/validate.sh .omp/skills/bidlobot-deploy/scripts/deploy.sh .omp/skills/bidlobot-deploy/scripts/status.sh` — 0 ошибок/предупреждений (после исправлений).
+8. `shellcheck deploy/backup.sh docs/llm/validate.sh` — 0 ошибок/предупреждений (после удаления мёртвых `scripts/backup.sh` и VM100 `deploy.sh`/`status.sh` в задаче 09).
 
 ## Правило разделения полномочий
 

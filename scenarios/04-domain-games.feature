@@ -22,11 +22,11 @@ Feature: Domain services and mini-games concurrency, security and invariants
     And invariant: external LLM subprocesses never inherit bot secrets and never hang past WaitDelay
 
   @bad @P0
-  Scenario: Member message downgrades admin status or ParsePeriod overflows int64
-    Given a chat administrator recorded via chat_member sending a message, or ParsePeriod("585y") / ParsePeriod("-1h")
-    When RecordMessage or ParsePeriod executes
-    Then administrator status is preserved and overflowing or non-positive periods are rejected with error
-    And invariant: message activity never downgrades privileged statuses and duration parsing never overflows silently
+  Scenario: Member message downgrades admin status or captcha kick failure allows answer retry
+    Given a chat administrator recorded via chat_member sending a message, or a user submitting a wrong captcha answer when BanChatMember fails
+    When RecordMessage or captcha.OnAnswer executes
+    Then administrator status is preserved and the failed captcha challenge is invalidated so it cannot be retried
+    And invariant: message activity never downgrades privileged statuses and failed captcha kicks never grant extra attempts
 
   @happy @P0
   Scenario: Domain services and mini-games execute cleanly with deterministic tests

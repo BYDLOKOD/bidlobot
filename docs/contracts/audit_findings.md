@@ -48,8 +48,8 @@
 - **D6 [HIGH]** `domain/stats/buffer.go:21-24,281-282` — игнорируемая ошибка `time.LoadLocation` (nil panic) и чтение tzdata с диска на каждое сообщение.
 - **D7 [HIGH]** `domain/membership/service.go:36` — `RecordMessage` понижает статус админа/создателя/restricted до `StatusMember`.
 - **D8 [HIGH]** `domain/monthstats/buffer.go:158-174` и `domain/stats/buffer.go:108-115` — окно потери данных при чтении во время `flush` (перманентная мемоизация неполного месяца), отменённый `ctx` при финальном flush, потеря сигнала `Stop()`, неотслеживаемая горутина `SetLiveTrackStart`.
-- **D9 [MEDIUM]** `domain/cleanup/cleanup.go:39-66` — переполнение `int64` в `ParsePeriod` (`585y`) и пропуск `<= 0`.
-- **D10 [MEDIUM]** `domain/gracekick/gracekick.go:205,264-292` — удаление некикнутых тикетов при отмене `ctx` и проглатывание ошибок `Delete` в `Cancel`.
+- **D9 [MEDIUM] [RETIRED -> T06]** `domain/cleanup/cleanup.go:39-66` — мёртвый пакет `cleanup` удаляется целиком в задаче 06 по директиве владельца о вычистке мёртвого кода.
+- **D10 [MEDIUM] [RETIRED -> T06]** `domain/gracekick/gracekick.go:205,264-292` — мёртвый пакет `gracekick` удаляется целиком в задаче 06 вместе с `gracekick_repo` и `AttachDailyCleanup`.
 - **D11 [MEDIUM]** `domain/captcha/service.go:103-163,229-275` — повторная попытка после сбоя кика на неверном ответе, гонка `OnAnswer`/`Sweep`, отсутствие проверки `chat == nil` в `chatDefaultPerms`, не-`Seeker` `welcome.mp4`.
 - **D12 [MEDIUM]** `games/{guess,hangman,dice}` — неатомарный read-modify-write при конкурентных запросах в одном чате.
 - **D13 [MEDIUM]** `domain/summarize/prompt.go:75-111`, `buffer.go:88-100` — `questions` не учтены в бюджете токенов, таймстемпы транскрипта в UTC вместо МСК; `buffer.go` не зануляет вытесненные слоты и условие компакции `> 4*maxPerChat` недостижимо.
@@ -68,7 +68,7 @@
 - **B10 [MEDIUM]** `internal/bot/reputation.go`, `rep_reaction.go`, `referral.go`, `games_battle.go` — двойное HTML-экранирование `FirstName`, боты допускаются через `/praise @bot`, утечка `@` пингов в `/battle` и `/refs`, фиксированный массив `[10]string` в `HandleRepTop`.
 - **B11 [MEDIUM]** `internal/bot/captcha.go:36-45,67-76` — обход капчи через `restricted(is_member=false)` и неотвеченный `AnswerCallbackQuery` на битый `cap:`.
 - **B12 [MEDIUM]** `internal/bot/predicates.go:58-76`, `cooldown.go:88-90`, `games_dice.go:75-78`, `setup.go:22-23`, `text/messages.go:19-22` — `textCommandPredicate` перехватывает команды чужих ботов и чувствителен к регистру; `gateMsg` пропускает `msg.From == nil`; `time.Unix(0,0).IsZero()` мёртвая ветка; английские описания `rep`/`reptop`; мёртвые константы `ErrSummarize*`.
-- **B13 [MEDIUM]** `cmd/bidlobot/config.go:88-96,135-157,196-198` — тихий fallback `envInt`/`envBool`, пропуск `CLEANUP_DAILY_BATCH=0` и пустых `PI_BINARY`/`PI_MODEL`.
+- **B13 [MEDIUM]** `cmd/bidlobot/config.go:88-96,135-157,196-198` — тихий fallback `envInt`/`envBool`, мёртвые поля/парсинг `CLEANUP_*` (удаляются вместе с `cleanup`/`gracekick`) и пропуск пустых `PI_BINARY`/`PI_MODEL`.
 
 ### Задача 07 — Медиа-пайплайны, SSRF, `/flush` и темы (`internal/bot/`)
 - **M1 [CRITICAL]** `tiktok_source.go`, `tiktok_comment.go`, `tiktok_repost.go`, `tiktok_audio.go`, `xpost.go` — сквозной SSRF и обход allowlist через редиректы, отсутствие фильтрации приватных/loopback/link-local IP и непроверенные `play`/`final` URL.
@@ -85,6 +85,6 @@
 
 ### Задача 09 — CI/CD, деплой, бэкапы и синхронизация документации
 - **O1 [HIGH]** `.github/workflows/ci.yml:67` (непиненный `actions/checkout@v4`, лишний `fetch-depth: 0`, нет `gofmt`/`validate.sh`) и `publish.yml` (нет `concurrency`, нет `-race`, избыточный `packages: write`, хрупкий `sed`).
-- **O2 [HIGH]** `deploy/backup.sh` (нет `trap` перезапуска бота, нет `flock`, небезопасная ротация на пробелах, нет `sync`) и `scripts/backup.sh` (ошибка ротации `awk '{print $2}'`, предсказуемый lock в `/tmp`).
-- **O3 [MEDIUM]** `Dockerfile` (`ARG YT_DLP_SHA256`, лишние `git`/`backups`, устаревшие комментарии), `deploy/env.example` и `.env.example` (пропущенные переменные), `.omp/skills/bidlobot-deploy/scripts/{deploy,status}.sh` (`shellcheck`, `|| true`, `GLM_`, сохранение `deepseek.com/default/key`).
+- **O2 [HIGH]** `deploy/backup.sh` (нет `trap` перезапуска бота, нет `flock`, небезопасная ротация на пробелах, нет `sync`) и мёртвый дубль `scripts/backup.sh` (удаляется в T09).
+- **O3 [MEDIUM]** `Dockerfile` (`ARG YT_DLP_SHA256`, лишние `git`/`backups`, устаревшие комментарии), `deploy/env.example` и `.env.example` (пропущенные переменные, удаление `CLEANUP_*`), мёртвые VM100-скрипты `.omp/skills/bidlobot-deploy/scripts/{deploy,status}.sh` (удаляются в T09, правка `deepseek.com/default/key` сохраняется в `docs/llm/70_deployment.md`).
 - **O4 [MEDIUM]** `docs/llm/validate.sh` (`cd ... || exit` + проверка закрывающего `---`), `docs/llm/56_tiktok_repost.md` (отсутствует закрывающий `---`), битые ссылки на `10_scope.md`/удалённые бинари/пакеты и 33 stale specs в `README.md`, `CLAUDE.md`, `docs/llm/*`.
