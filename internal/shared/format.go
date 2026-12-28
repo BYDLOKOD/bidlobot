@@ -8,16 +8,40 @@ import (
 	"time"
 )
 
+// DefuseMentions inserts U+2060 WORD JOINER after every '@' so Telegram
+// never parses user-supplied or third-party handles as notifying mentions.
+func DefuseMentions(s string) string {
+	if !strings.ContainsRune(s, '@') {
+		return s
+	}
+	return strings.ReplaceAll(s, "@", "@\u2060")
+}
+
 func FormatNumber(n int64) string {
-	if n < 0 {
-		return "-" + FormatNumber(-n)
+	neg := n < 0
+	var u uint64
+	if neg {
+		// Two's complement conversion safely handles math.MinInt64 without overflow.
+		u = ^uint64(n) + 1
+	} else {
+		u = uint64(n)
 	}
-	if n < 1000 {
-		return strconv.FormatInt(n, 10)
+	if u < 1000 {
+		if neg {
+			return "-" + strconv.FormatUint(u, 10)
+		}
+		return strconv.FormatUint(u, 10)
 	}
-	s := strconv.FormatInt(n, 10)
+	s := strconv.FormatUint(u, 10)
 	var b strings.Builder
-	b.Grow(len(s) + (len(s)-1)/3)
+	extra := (len(s) - 1) / 3
+	if neg {
+		extra++
+	}
+	b.Grow(len(s) + extra)
+	if neg {
+		b.WriteByte('-')
+	}
 	off := len(s) % 3
 	if off == 0 {
 		off = 3
@@ -39,38 +63,29 @@ func FormatDate(t time.Time) string {
 	return t.UTC().Format("Jan 2, 2006")
 }
 
-// UserDisplay renders a member's identity as INERT text: the handle is
-// shown WITHOUT a leading '@'. A literal "@handle" of a real account is
-// parsed by Telegram as a mention that notifies that user, so a command
-// anyone can run (stats, games, attribution lines) would ping everyone
-// it lists every time it is invoked - reading a leaderboard would
-// mass-summon the chat. Bare "handle" is plain, non-notifying text.
-// The sanctioned member-notifying outputs are the gracekick public tag
-// and the birthday greeting; both build their own mention and never
-// route through here.
+// UserDisplay renders a member's identity as INERT text: handles are shown
+// without a leading '@', and any '@' inside FirstName is defused with
+// U+2060 so Telegram never turns a display name into a notifying mention.
+// Output is HTML-safe; callers must NOT re-escape it.
 func UserDisplay(username, firstName string) string {
-	if username != "" {
-		return username
+	handle := DefuseMentions(html.EscapeString(strings.TrimPrefix(strings.TrimSpace(username), "@")))
+	if handle != "" {
+		return handle
 	}
-	return html.EscapeString(firstName)
+	return DefuseMentions(html.EscapeString(firstName))
 }
 
 // UserDisplayFull shows BOTH the human name and the handle when known:
-// "Имя (handle)" - the handle WITHOUT '@', for the same anti-mention
-// reason as UserDisplay (do not turn a stats/games line into a
-// notification). Falls back to "handle" (no name) or the escaped name
-// (no handle - e.g. history imported from a Telegram Desktop export,
-// which carries display names but no usernames; the handle fills in
-// once that user writes live). Returns "" when nothing is known so
-// callers fall back to "User <id>". Output is HTML-safe (name escaped;
-// handle chars are [A-Za-z0-9_]); callers must NOT re-escape it.
+// "Имя (handle)" without '@', with any '@' in FirstName defused. Output
+// is HTML-safe; callers must NOT re-escape it.
 func UserDisplayFull(username, firstName string) string {
-	name := html.EscapeString(strings.TrimSpace(firstName))
+	name := DefuseMentions(html.EscapeString(strings.TrimSpace(firstName)))
+	handle := DefuseMentions(html.EscapeString(strings.TrimPrefix(strings.TrimSpace(username), "@")))
 	switch {
-	case name != "" && username != "":
-		return fmt.Sprintf("%s (%s)", name, username)
-	case username != "":
-		return username
+	case name != "" && handle != "":
+		return fmt.Sprintf("%s (%s)", name, handle)
+	case handle != "":
+		return handle
 	default:
 		return name
 	}

@@ -176,12 +176,25 @@ func (l *Limiter) getOrCreateLocked(chatID int64) *chatBucket {
 	return b
 }
 
-func (l *Limiter) deleteBucket(chatID int64, b *chatBucket) {
+// tryRemoveIdleBucket atomically checks that b has no pending work,
+// marks its worker stopped, and deletes b from l.buckets under the
+// canonical l.mu -> b.mu lock order. This prevents a concurrent Wait
+// from enqueuing onto b and having b deleted out from under a live worker.
+func (l *Limiter) tryRemoveIdleBucket(b *chatBucket) bool {
+	now := time.Now()
 	l.mu.Lock()
-	if cur, ok := l.buckets[chatID]; ok && cur == b {
-		delete(l.buckets, chatID)
+	defer l.mu.Unlock()
+	b.mu.Lock()
+	if len(b.queue) > 0 || b.nextAllowedAt.After(now) {
+		b.mu.Unlock()
+		return false
 	}
-	l.mu.Unlock()
+	b.workerRunning = false
+	b.mu.Unlock()
+	if cur, ok := l.buckets[b.chatID]; ok && cur == b {
+		delete(l.buckets, b.chatID)
+	}
+	return true
 }
 
 func (l *Limiter) reaper() {
@@ -205,6 +218,7 @@ func (l *Limiter) sweepIdle() {
 	for id, b := range l.buckets {
 		b.mu.Lock()
 		idle := len(b.queue) == 0 && !b.workerRunning &&
+			!b.nextAllowedAt.After(now) &&
 			!b.lastSeenAt.IsZero() && now.Sub(b.lastSeenAt) > l.idleTimeout
 		b.mu.Unlock()
 		if idle {
@@ -315,6 +329,11 @@ func (b *chatBucket) run(l *Limiter) {
 	defer l.wg.Done()
 	idleTimer := time.NewTimer(l.idleTimeout)
 	defer idleTimer.Stop()
+	slotTimer := time.NewTimer(0)
+	if !slotTimer.Stop() {
+		<-slotTimer.C
+	}
+	defer slotTimer.Stop()
 
 	for {
 		// Drain one request, or wait for one.
@@ -339,7 +358,7 @@ func (b *chatBucket) run(l *Limiter) {
 			case <-b.signal:
 				continue
 			case <-idleTimer.C:
-				if b.tryExitIfEmpty(l) {
+				if l.tryRemoveIdleBucket(b) {
 					return
 				}
 				continue
@@ -352,9 +371,19 @@ func (b *chatBucket) run(l *Limiter) {
 		}
 
 		// Wait until next slot.
+		b.mu.Lock()
+		nextAllowed := b.nextAllowedAt
+		b.mu.Unlock()
 		now := time.Now()
-		if b.nextAllowedAt.After(now) {
-			wait := b.nextAllowedAt.Sub(now)
+		if nextAllowed.After(now) {
+			wait := nextAllowed.Sub(now)
+			if !slotTimer.Stop() {
+				select {
+				case <-slotTimer.C:
+				default:
+				}
+			}
+			slotTimer.Reset(wait)
 			select {
 			case <-l.stopCh:
 				r.deliver(ErrLimiterClosed)
@@ -364,7 +393,7 @@ func (b *chatBucket) run(l *Limiter) {
 				r.deliver(ErrLimiterClosed)
 				b.markStopped()
 				return
-			case <-time.After(wait):
+			case <-slotTimer.C:
 			}
 			if r.isCanceled() {
 				continue
@@ -403,19 +432,4 @@ func (b *chatBucket) markStopped() {
 	}
 	b.queue = nil
 	b.mu.Unlock()
-}
-
-// tryExitIfEmpty exits the worker only if no work has accumulated since
-// the timer fired - we re-check under lock to avoid losing a request.
-func (b *chatBucket) tryExitIfEmpty(l *Limiter) bool {
-	b.mu.Lock()
-	if len(b.queue) > 0 {
-		b.mu.Unlock()
-		return false
-	}
-	b.workerRunning = false
-	b.mu.Unlock()
-	// Allow reaper to delete the bucket eventually.
-	l.deleteBucket(b.chatID, b)
-	return true
 }

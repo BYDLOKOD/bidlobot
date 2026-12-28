@@ -369,3 +369,19 @@ func TestJitterStaysWithinBand(t *testing.T) {
 		}
 	}
 }
+
+func TestBareHTTP5xxUsesServerErrorLadder(t *testing.T) {
+	calls := atomic.Int32{}
+	sleep := &instantSleep{}
+	err := retry.Do(context.Background(), retry.Policy{Sleep: sleep.Fn, Jitter: noJitter},
+		func(ctx context.Context) error {
+			calls.Add(1)
+			return errors.New("internal server error: 502")
+		})
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if calls.Load() != int32(retry.MaxServerErrorAttempts) {
+		t.Fatalf("bare HTTP 502 attempts = %d, want %d (server ladder)", calls.Load(), retry.MaxServerErrorAttempts)
+	}
+}

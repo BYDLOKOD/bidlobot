@@ -6,7 +6,7 @@
 
 - [x] 01 RDD migration baseline and repo hygiene -- `tasks/01-rdd-migration-baseline.md` -- no deps -> G1 -- `scenarios/01-rdd-foundation.feature` (bad paths: unignored `/env` secret leak, orphan empty dirs, broken RDD validator state)
 - [x] 02 Fix bbolt MigrateChatID and storage repo atomicity -- `tasks/02-storage-bbolt-fixes.md` -- G1 -> G2 -- `scenarios/02-storage-migration.feature` (bad paths: cursor skip on multi-month migration, destination overwrite, captcha index clobber, corrupt deferred row)
-- [ ] 03 Harden ratelimit, retry, tgclient, AdminCache and format -- `tasks/03-shared-transport-fixes.md` -- G2 -> G3 -- `scenarios/03-shared-transport.feature` (bad paths: idle-exit dual worker race, AdminCache global lock stall, HTTP 5xx misclass / duplicate slideshow, `@` ping via FirstName)
+- [x] 03 Harden ratelimit, retry, tgclient, AdminCache and format -- `tasks/03-shared-transport-fixes.md` -- G2 -> G3 -- `scenarios/03-shared-transport.feature` (bad paths: idle-exit dual worker race, AdminCache global lock stall, HTTP 5xx misclass / duplicate slideshow, `@` ping via FirstName)
 - [ ] 04 RETRO Wave 1 business and technical audit -- `tasks/04-retro-wave1.md` -- G3 -> G4 -- `scenarios/01-rdd-foundation.feature` (bad paths: stale tracker/links or race regression blocks Wave 2)
 
 ## Wave 2 — Domain, Games, Bot Core & Media Pipelines

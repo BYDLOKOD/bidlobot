@@ -2,13 +2,13 @@
 id: "03"
 title: "Harden ratelimit, retry, tgclient, AdminCache and format"
 priority: "P0"
-status: "pending"
+status: done
 depends_on: ["G2"]
 gate_out: "G3"
 tz: ["FR-01", "FR-02", "FR-03", "FR-08", "FR-09", "FR-10", "FR-11", "FR-13", "FR-14", "NFR-01", "NFR-02", "NFR-03"]
 scenarios: ["scenarios/03-shared-transport.feature"]
 contracts: ["docs/contracts/audit_findings.md"]
-files: ["internal/shared/ratelimit/ratelimit.go", "internal/shared/ratelimit/ratelimit_test.go", "internal/shared/admin.go", "internal/shared/retry/retry.go", "internal/shared/retry/retry_test.go", "internal/shared/tgclient/client.go", "internal/shared/tgclient/client_test.go", "internal/shared/tgclient/slideshow.go", "internal/shared/tgclient/slideshow_test.go", "internal/shared/format.go", "internal/shared/format_test.go"]
+files: ["internal/shared/ratelimit/ratelimit.go", "internal/shared/ratelimit/ratelimit_test.go", "internal/shared/admin.go", "internal/shared/admin_test.go", "internal/shared/retry/retry.go", "internal/shared/retry/retry_test.go", "internal/shared/tgclient/client.go", "internal/shared/tgclient/client_test.go", "internal/shared/tgclient/slideshow.go", "internal/shared/tgclient/slideshow_test.go", "internal/shared/format.go", "internal/shared/format_test.go"]
 verify: ["GOMAXPROCS=1 nice -n 19 go test -p 1 -race -count=1 ./internal/shared/..."]
 ---
 
@@ -30,4 +30,5 @@ Basis: FR-01, FR-02, FR-03, FR-08..FR-11, FR-13, FR-14, NFR-01..NFR-03 (audit fi
 
 ## Verification evidence
 
-Pending
+
+- GOMAXPROCS=1 nice -n 19 go test -p 1 -race -count=1 ./internal/shared/... | all 4 shared packages PASS (0 races), R1..R8 verified | unit tests with mock callers

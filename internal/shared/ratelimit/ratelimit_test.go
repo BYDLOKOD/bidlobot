@@ -327,3 +327,48 @@ func TestCloseIsIdempotent(t *testing.T) {
 	l.Close()
 	l.Close()
 }
+
+// TestIdleExitRaceDoesNotBypassRateLimit hammers Wait around the idle
+// timeout boundary to confirm a live bucket is never deleted out from
+// under an active worker.
+func TestIdleExitRaceDoesNotBypassRateLimit(t *testing.T) {
+	rate := 8 * time.Millisecond
+	l := ratelimit.New(ratelimit.Config{
+		Rate:           rate,
+		QueueCapacity:  64,
+		IdleTimeout:    4 * time.Millisecond,
+		ReaperInterval: 2 * time.Millisecond,
+		Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	defer l.Close()
+
+	const total = 16
+	var completed atomic.Int32
+	var wg sync.WaitGroup
+	start := time.Now()
+	for round := 0; round < 4; round++ {
+		for g := 0; g < 4; g++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				if err := l.Wait(ctx, 42); err != nil {
+					t.Errorf("Wait failed: %v", err)
+					return
+				}
+				completed.Add(1)
+			}()
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	wg.Wait()
+	elapsed := time.Since(start)
+	if got := completed.Load(); got != total {
+		t.Fatalf("completed = %d, want %d", got, total)
+	}
+	minExpected := rate*(total-1) - 10*time.Millisecond
+	if elapsed < minExpected {
+		t.Fatalf("rate limit bypassed during idle-exit race: elapsed=%s < min=%s", elapsed, minExpected)
+	}
+}

@@ -15,6 +15,7 @@ import (
 
 	"github.com/mymmrac/telego"
 	"github.com/mymmrac/telego/telegoapi"
+	"github.com/mymmrac/telego/telegoutil"
 
 	"github.com/veschin/bidlobot/internal/shared/ratelimit"
 	"github.com/veschin/bidlobot/internal/shared/retry"
@@ -566,5 +567,96 @@ func TestNewRejectsMissingDeps(t *testing.T) {
 				t.Fatal("expected error")
 			}
 		})
+	}
+}
+
+type migrateInspectCaller struct {
+	mu       sync.Mutex
+	calls    int
+	bodies   []string
+	failCode int
+	newID    int64
+}
+
+func (c *migrateInspectCaller) Call(_ context.Context, _ string, data *telegoapi.RequestData) (*telegoapi.Response, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.calls++
+	c.bodies = append(c.bodies, string(data.BodyRaw))
+	if c.calls == 1 {
+		return &telegoapi.Response{
+			Ok: false,
+			Error: &telegoapi.Error{
+				ErrorCode:   400,
+				Description: "Bad Request: group chat was upgraded to a supergroup",
+				Parameters:  &telegoapi.ResponseParameters{MigrateToChatID: c.newID},
+			},
+		}, nil
+	}
+	return &telegoapi.Response{Ok: true, Result: json.RawMessage(`{"message_id":99,"date":1,"chat":{"id":-100999,"type":"supergroup"}}`)}, nil
+}
+
+func TestSendMessageMigrationClearsStaleReplyParameters(t *testing.T) {
+	caller := &migrateInspectCaller{newID: -100999}
+	c := newClientWithCaller(t, caller)
+	params := &telego.SendMessageParams{
+		ChatID:          telego.ChatID{ID: -42},
+		Text:            "hello",
+		ReplyParameters: &telego.ReplyParameters{MessageID: 5},
+	}
+	if _, err := c.SendMessage(context.Background(), params); err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+	if params.ReplyParameters != nil {
+		t.Fatalf("ReplyParameters was not cleared after migration replay: %+v", params.ReplyParameters)
+	}
+}
+
+func TestCopyMessageCrossChatDoesNotMigrateTargetChat(t *testing.T) {
+	caller := &migrateInspectCaller{newID: -100999}
+	c := newClientWithCaller(t, caller)
+	mig := c.migrator.(*fakeMigrator)
+	_, err := c.CopyMessage(context.Background(), &telego.CopyMessageParams{
+		ChatID:     telego.ChatID{ID: -10},
+		FromChatID: telego.ChatID{ID: -42},
+		MessageID:  5,
+	})
+	if err == nil {
+		t.Fatal("expected error for ambiguous cross-chat migrate_to_chat_id")
+	}
+	if len(mig.calls) != 0 {
+		t.Fatalf("cross-chat CopyMessage must not migrate target chat: %+v", mig.calls)
+	}
+}
+
+func TestSendAnimationSeekableBytesRewindsAndRejectsNonSeekable(t *testing.T) {
+	payload := bytes.Repeat([]byte("welcome-mp4-"), 64)
+	caller := &readingTransportCaller{}
+	c := newClientWithCaller(t, caller)
+
+	// Non-seekable telegoutil.FileFromBytes must fail permanently without calling API.
+	if _, err := c.SendAnimation(context.Background(), &telego.SendAnimationParams{
+		ChatID:    telego.ChatID{ID: -100},
+		Animation: telegoutil.FileFromBytes(payload, "welcome.mp4"),
+	}); err == nil {
+		t.Fatal("expected error for non-seekable upload reader")
+	}
+	if len(caller.uploads()) != 0 {
+		t.Fatalf("non-seekable upload should not reach API, got %d calls", len(caller.uploads()))
+	}
+
+	// SeekableBytesFile must rewind cleanly across transport retry.
+	if _, err := c.SendAnimation(context.Background(), &telego.SendAnimationParams{
+		ChatID:    telego.ChatID{ID: -100},
+		Animation: SeekableBytesFile("welcome.mp4", payload),
+	}); err != nil {
+		t.Fatalf("SeekableBytesFile retry failed: %v", err)
+	}
+	bodies := caller.uploads()
+	if len(bodies) != mediaMaxTransportAttempts {
+		t.Fatalf("attempts = %d, want %d", len(bodies), mediaMaxTransportAttempts)
+	}
+	if !bytes.Contains(bodies[1], payload) {
+		t.Fatalf("retried SeekableBytesFile attempt lost payload")
 	}
 }
