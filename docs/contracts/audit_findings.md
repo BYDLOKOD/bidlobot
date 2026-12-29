@@ -13,6 +13,7 @@
 | `06` | `cmd/bidlobot/` и `internal/bot/` core (wiring, shutdown, `routes.go`, `admission`, `rep_reaction`, `referral`, `inline`, `config`, чистка мёртвого кода) | `done` | 8 | 11 |
 | `07` | `internal/bot/` медиа/контент/очередь (SSRF, `/flush`, `tiktok`, `instagram`, `xpost`, `youtube`, `summarize`, `MessageThreadID`) | `done` | 10 | 8 |
 | `09` | CI/CD, Docker, backup/deploy-скрипты и синхронизация `docs/llm/*`, `README.md`, `CLAUDE.md` | `done` | 4 | 10 |
+| `11` | Post-deploy TikTok comment shortlinks, Happy Eyeballs dialer, streaming timeout & `tikwm` retries (`T1..T7`) | `done` | 5 | 2 |
 
 ## Детальный реестр подтверждённых багов
 
@@ -88,3 +89,12 @@
 - **O2 [HIGH]** `deploy/backup.sh` (добавлены `trap` перезапуска бота, `flock`, NUL-безопасная ротация, `sync`) и мёртвый дубль `scripts/backup.sh` (удалён в T09).
 - **O3 [MEDIUM]** `Dockerfile` (`ARG YT_DLP_SHA256`, удалены `git`/`backups`), `deploy/env.example` и `.env.example` (удалены `CLEANUP_*`, добавлены `HEALTH_PORT`/`CAPTCHA_*`/`BIRTHDAY_ENABLED`), мёртвые VM100-скрипты `.omp/skills/bidlobot-deploy/scripts/{deploy,status}.sh` удалены в T09 с сохранением `deepseek.com/default/key` в `docs/llm/70_deployment.md`.
 - **O4 [MEDIUM]** `docs/llm/validate.sh` (`cd "$ROOT" || exit 1` + проверка закрывающего `---`, SHA-256 закреплён в `judge_manifest.md`), `docs/llm/56_tiktok_repost.md` (закрывающий `---`) и полная синхронизация `README.md`, `CLAUDE.md`, `docs/llm/*` (0 errors, 0 warnings, 0 stale).
+
+### Задача 11 — Post-deploy надёжность TikTok-комментариев и скачивания видео (`done`)
+- **T1 [CRITICAL]** `tiktok_comment.go:279-292`, `tiktok_repost.go:268-281` — `resolveTikTokURL` делает полный `GET` до конечной страницы `www.tiktok.com` и при SNI-разрыве/ошибке молча отбрасывает уже полученный заголовок `Location` (с `share_comment_id`), без лога откатываясь в обычное видео без комментария.
+- **T2 [HIGH]** `tiktok_comment.go:244-275`, `tiktok_repost.go:104-112` — `isTikTokShortLink` не распознаёт короткие ссылки `tiktok.com/t/...`, `isTikTokHost` режет поддомены кроме `www`/`m`/`vm`/`vt`, а `tiktokCommentIDFromURL`/`tiktokVideoID` не распознают `/v/<id>.html` и `/photo/<id>`.
+- **T3 [HIGH]** `tiktok_comment.go:127`, `tiktok_source.go:39,113,144` — `tiktokCommentHTTPClient` имеет жёсткий `http.Client.Timeout = 30s`, который обрывает потоковую загрузку 50 MiB видео/аудио на 30-й секунде, перебивая `mirrorDownloadTimeout = 120s`.
+- **T4 [HIGH]** `tiktok_source.go:75-175`, `tiktok_comment.go:153-178,342-375` — `fetchTikTokMedia`, `tikwmGet` и CDN-скачивание не делают ни одного ретрая на транзиентный `tikwm` `code=-1` (`Free Api Limit`), HTTP `429`/`5xx` и сетевые сбросы, из-за чего на SNI-фильтрованном провайдере видео сразу проваливается в нерабочий `yt-dlp`.
+- **T5 [HIGH]** `repost_common.go:108-148` — последовательный цикл `for _, ip := range ips` с `Timeout: 15s` на IP в `safeDialContext` сломал RFC 6555 Happy Eyeballs; на multi-IP Akamai/Cloudflare хостах или при недоступном IPv6 запрос зависает до таймаута клиента вместо переключения на рабочий IPv4.
+- **T6 [MEDIUM]** `tiktok_repost.go:223,241,270`, `tiktok_comment.go:837-905` — общий 90-секундный контекст `processTikTokComment` делится между сканированием комментариев (`fetchTikTokComment`, до 40 запросов × 1.5с + RTT) и `postTikTokVideo`/`sendTikTokComment`, урезая бюджет загрузки видео.
+- **T7 [MEDIUM]** `tiktok_comment.go:279-292`, `repost_common.go:159` — ссылки и редиректы `http://` на TikTok-хостах принимаются `validTikTokURL`, но отклоняются `safeRoundTripper` без апгрейда на `https://`.

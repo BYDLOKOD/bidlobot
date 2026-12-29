@@ -18,19 +18,19 @@ type slideshowSender interface {
 }
 
 // The slideshow downloads run sequentially: up to MaxSlideshowPhotos images
-// plus the soundtrack, each bounded by tiktokCommentHTTPClient's own 30s
-// timeout. One fixed budget (the old mirrorDownloadTimeout) made a large
-// slideshow impossible: 50 slow fetches could never finish in 120s, so every
-// /flush re-ran the same doomed batch until the deferred TTL. The batch
-// allowance therefore scales with the attachment count.
+// (each bounded by tikwmRequestTimeout = 30s inside downloadCommentImage)
+// plus the soundtrack (bounded by tiktokAudioDownloadTimeout = 120s inside
+// downloadTikTokAudio, with ResponseHeaderTimeout = 30s). One fixed 120s
+// budget made a large slideshow impossible: 50 slow fetches could never
+// finish in 120s, so every /flush re-ran the same doomed batch until the
+// deferred TTL. The batch allowance therefore scales with attachment count.
 const (
 	slideshowDownloadBase          = 30 * time.Second
 	slideshowDownloadPerAttachment = 30 * time.Second
 )
 
 // slideshowDownloadBudget returns the total deadline for one slideshow's
-// downloads. It matches the worst case the per-request client timeout already
-// allows, so a single stalled file can never starve the rest of the batch.
+// downloads so a single slow slide cannot starve the rest of the batch.
 func slideshowDownloadBudget(attachments int) time.Duration {
 	if attachments < 1 {
 		attachments = 1

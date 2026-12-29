@@ -118,15 +118,35 @@ const (
 	tikwmPathReply = "/api/comment/reply"
 )
 
-// advertises 1 request/second; 1.5s keeps a safe margin - the limiter
-// rejects 1.1s gaps). A variable so tests can shrink it.
+// tikwmMinInterval keeps the bot inside tikwm's 1 req/s free-tier rate
+// limit (1.5s margin). A variable so tests can shrink it.
 var tikwmMinInterval = 1500 * time.Millisecond
 
-// tiktokCommentHTTPClient is the shared SSRF-hardened client for tikwm
-// and image/video-CDN requests.
-var tiktokCommentHTTPClient = newSafeHTTPClient(30*time.Second, nil)
+const (
+	// tikwmMaxAttempts bounds retries on transient tikwm/CDN faults
+	// (rate-limit code -1, HTTP 429/5xx, transport resets).
+	tikwmMaxAttempts = 3
 
-// tiktokShortlinkHTTPClient resolves TikTok short links (vm./vt.) while
+	// tikwmRequestTimeout caps one tikwm JSON metadata/comment API call.
+	tikwmRequestTimeout = 30 * time.Second
+)
+
+// Per-phase deadlines inside processTikTokComment so a deep comment scan
+// cannot starve video downloading/uploading or quote delivery. Package-level
+// variables so tests can shrink them.
+var (
+	tiktokCommentFetchTimeout = 90 * time.Second
+	tiktokCommentVideoTimeout = 150 * time.Second
+	tiktokCommentSendTimeout  = 60 * time.Second
+)
+
+// tiktokCommentHTTPClient is the shared SSRF-hardened client for tikwm
+// and image/video-CDN requests. Timeout is 0 so streaming 50 MiB videos
+// uses the caller's ctx deadline (mirrorDownloadTimeout = 120s) instead of
+// aborting at 30s, while ResponseHeaderTimeout (30s) bounds stalled headers.
+var tiktokCommentHTTPClient = newSafeHTTPClient(0, nil)
+
+// tiktokShortlinkHTTPClient resolves TikTok short links (vm./vt./t/) while
 // restricting every hop (initial + redirects) to allowlisted TikTok hosts
 // and public unicast IPs so a redirect cannot reach off-TikTok hosts.
 var tiktokShortlinkHTTPClient = newSafeHTTPClient(30*time.Second, isTikTokHost)
@@ -175,6 +195,49 @@ func tikwmPace(ctx context.Context) error {
 	case <-timer.C:
 		return nil
 	}
+}
+
+// tikwmNotifyRateLimit pushes the shared pacer window forward after a
+// tikwm rate-limit answer (code -1 or HTTP 429) so the next attempt or
+// concurrent caller waits a full interval before hitting tikwm again.
+func tikwmNotifyRateLimit() {
+	if tikwmMinInterval <= 0 {
+		return
+	}
+	tikwmMu.Lock()
+	next := time.Now().Add(tikwmMinInterval)
+	if next.After(tikwmLast) {
+		tikwmLast = next
+	}
+	tikwmMu.Unlock()
+}
+
+// isTikwmRateLimit reports whether a tikwm error message signals a free-tier
+// rate-limit rejection that should push the shared pacer window forward.
+func isTikwmRateLimit(msg string) bool {
+	low := strings.ToLower(msg)
+	return strings.Contains(low, "limit") || strings.Contains(low, "too many") || strings.Contains(low, "frequent")
+}
+
+// isTransientTikwmError reports whether a tikwm API response code/message
+// represents a transient rate-limit or upstream hiccup worth retrying.
+// tikwm also returns code == -1 for permanent errors ("Url parsing is failed",
+// "Video is not found or private"), so permanent messages must fail fast.
+func isTransientTikwmError(code int, msg string) bool {
+	if isTikwmRateLimit(msg) {
+		return true
+	}
+	trimmed := strings.TrimSpace(msg)
+	if code == -1 && trimmed == "" {
+		return true
+	}
+	low := strings.ToLower(trimmed)
+	return strings.Contains(low, "busy") || strings.Contains(low, "try again") || strings.Contains(low, "timeout")
+}
+
+// isTransientHTTPStatus reports HTTP statuses worth retrying (429 and 5xx).
+func isTransientHTTPStatus(status int) bool {
+	return status == http.StatusTooManyRequests || status >= http.StatusInternalServerError
 }
 
 // --- Decision gate (unit-testable) ---------------------------------------
@@ -239,15 +302,16 @@ func hasAnyMedia(msg *telego.Message) bool {
 
 // tiktokCommentIDFromURL extracts the comment reference from one TikTok
 // URL. Both param spellings are accepted: comment_id (web timestamp
-// permalink) and share_comment_id (app share button). Returns the
-// canonical video URL (scheme://host/path, tracking query stripped - it
-// is what tikwm expects) and the comment id.
+// permalink) and share_comment_id (app share button). Supports /video/,
+// /photo/, and mobile /v/<id>.html paths. Returns the canonical video URL
+// (tracking query stripped - what tikwm expects) and the comment id.
 func tiktokCommentIDFromURL(raw string) (videoURL, commentID string, ok bool) {
 	u, err := url.Parse(ensureScheme(raw))
 	if err != nil || (!strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https")) || u.User != nil || !isTikTokHost(u.Host) {
 		return "", "", false
 	}
-	if !strings.Contains(u.Path, "/video/") {
+	vid := tiktokVideoID(raw)
+	if vid == "" {
 		return "", "", false
 	}
 	cid := u.Query().Get("comment_id")
@@ -257,55 +321,157 @@ func tiktokCommentIDFromURL(raw string) (videoURL, commentID string, ok bool) {
 	if cid == "" {
 		return "", "", false
 	}
-	return u.Scheme + "://" + u.Host + u.Path, cid, true
+	if strings.Contains(u.Path, "/video/") || strings.Contains(u.Path, "/photo/") {
+		return "https://" + u.Host + u.Path, cid, true
+	}
+	// Mobile /v/<id>.html links canonicalize to the standard video URL form
+	// so tikwm's comment and media endpoints handle them uniformly.
+	return "https://www.tiktok.com/@/video/" + vid, cid, true
 }
 
-// isTikTokShortLink reports a vm./vt. redirect link: it may hide a
-// comment permalink, so the middleware resolves it before dispatch.
+// isTikTokShortLink reports a redirect link (vm./vt./t. or /t/ or
+// /i18n/share/) that may hide a comment permalink behind its Location header.
 func isTikTokShortLink(raw string) bool {
 	u, err := url.Parse(ensureScheme(raw))
-	if err != nil {
+	if err != nil || !isTikTokHost(u.Host) {
 		return false
 	}
 	host := strings.ToLower(u.Host)
 	if h, _, ok := strings.Cut(host, ":"); ok {
 		host = h
 	}
-	return host == "vm.tiktok.com" || host == "vt.tiktok.com"
+	if host == "vm.tiktok.com" || host == "vt.tiktok.com" || host == "t.tiktok.com" {
+		return true
+	}
+	if rest, ok := strings.CutPrefix(u.Path, "/t/"); ok && strings.Trim(rest, "/") != "" {
+		return true
+	}
+	if strings.HasPrefix(u.Path, "/i18n/share/") {
+		return true
+	}
+	return false
 }
 
-// resolveTikTokURL follows the redirect chain of a TikTok link and
-// returns the final URL ("" on any error).
+// normalizeTikTokHTTPS ensures a scheme and upgrades http:// to https://
+// on allowlisted TikTok hosts without mutating non-TikTok URLs (e.g.
+// local httptest stubs).
+func normalizeTikTokHTTPS(raw string) string {
+	s := ensureScheme(raw)
+	u, err := url.Parse(s)
+	if err != nil {
+		return s
+	}
+	if strings.EqualFold(u.Scheme, "http") && isTikTokHost(u.Host) {
+		u.Scheme = "https"
+		return u.String()
+	}
+	return s
+}
+
+// resolveTikTokURL follows redirect hops of a TikTok link and returns
+// the resolved URL ("" on error).
 func resolveTikTokURL(ctx context.Context, client *http.Client, raw string) string {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ensureScheme(raw), nil)
-	if err != nil {
-		return ""
-	}
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36")
-	resp, err := client.Do(req)
-	if err != nil {
-		return ""
-	}
-	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
-	return resp.Request.URL.String()
+	resolved, _ := resolveTikTokURLWithErr(ctx, client, raw)
+	return resolved
 }
 
-// tiktokVideoID extracts the numeric video id from a canonical video
-// URL path ("" when absent).
+// resolveTikTokURLWithErr walks redirect Location headers step-by-step
+// without downloading the final www.tiktok.com HTML page. Stopping on the
+// first Location that carries a comment or canonical video/photo ID avoids
+// TLS-SNI EOF failures on www.tiktok.com while keeping SSRF allowlist
+// enforcement active on every hop.
+func resolveTikTokURLWithErr(ctx context.Context, client *http.Client, raw string) (string, error) {
+	if client == nil {
+		return "", errors.New("nil http client")
+	}
+	var hostAllowed func(string) bool
+	requireHTTPS := false
+	if srt, ok := client.Transport.(*safeRoundTripper); ok {
+		hostAllowed = srt.hostAllowed
+		requireHTTPS = true
+	}
+	hopClient := *client
+	hopClient.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+
+	cur := normalizeTikTokHTTPS(raw)
+	for hop := range 10 {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, cur, nil)
+		if err != nil {
+			return "", err
+		}
+		req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36")
+		resp, err := hopClient.Do(req)
+		if err != nil {
+			if hop > 0 && validTikTokURL(cur) {
+				return cur, nil
+			}
+			return "", err
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+		resp.Body.Close()
+
+		loc := resp.Header.Get("Location")
+		if resp.StatusCode < 300 || resp.StatusCode >= 400 || loc == "" {
+			return resp.Request.URL.String(), nil
+		}
+
+		nextURL, err := req.URL.Parse(loc)
+		if err != nil {
+			return "", fmt.Errorf("invalid redirect location: %w", err)
+		}
+		if nextURL.User != nil {
+			return "", errors.New("ssrf: redirect with userinfo rejected")
+		}
+		if !strings.EqualFold(nextURL.Scheme, "http") && !strings.EqualFold(nextURL.Scheme, "https") {
+			return "", fmt.Errorf("ssrf: redirect scheme %q rejected", nextURL.Scheme)
+		}
+		if strings.EqualFold(nextURL.Scheme, "http") && isTikTokHost(nextURL.Host) {
+			nextURL.Scheme = "https"
+		}
+		if requireHTTPS && !strings.EqualFold(nextURL.Scheme, "https") {
+			return "", fmt.Errorf("ssrf: non-https redirect %q rejected", nextURL.Scheme)
+		}
+		if hostAllowed != nil && !hostAllowed(strings.ToLower(nextURL.Hostname())) {
+			return "", fmt.Errorf("ssrf: redirect host %q not in allowlist", nextURL.Hostname())
+		}
+
+		nextStr := nextURL.String()
+		// Stop before fetching the final page once the Location already
+		// yields the comment reference or canonical video/photo URL.
+		if _, _, ok := tiktokCommentIDFromURL(nextStr); ok {
+			return nextStr, nil
+		}
+		if !isTikTokShortLink(nextStr) && tiktokVideoID(nextStr) != "" {
+			return nextStr, nil
+		}
+		cur = nextStr
+	}
+	return "", errors.New("ssrf: stopped after 10 redirects")
+}
+
+// tiktokVideoID extracts the numeric item id from a TikTok /video/,
+// /photo/, or mobile /v/<id>.html URL path ("" when absent).
 func tiktokVideoID(videoURL string) string {
 	u, err := url.Parse(ensureScheme(videoURL))
 	if err != nil {
 		return ""
 	}
-	_, id, ok := strings.Cut(u.Path, "/video/")
-	if !ok {
-		return ""
+	for _, marker := range []string{"/video/", "/photo/", "/v/"} {
+		_, id, ok := strings.Cut(u.Path, marker)
+		if !ok {
+			continue
+		}
+		if rest, _, ok := strings.Cut(id, "/"); ok {
+			id = rest
+		}
+		id = strings.TrimSuffix(id, ".html")
+		if id != "" {
+			return id
+		}
 	}
-	if rest, _, ok := strings.Cut(id, "/"); ok {
-		id = rest
-	}
-	return id
+	return ""
 }
 
 // --- Fetch ----------------------------------------------------------------
@@ -338,42 +504,85 @@ type tikwmCommentPage struct {
 	} `json:"data"`
 }
 
-// tikwmGet performs one paced tikwm GET and decodes the page. budget
-// counts the remaining requests across the whole scan (top-level pages
-// plus reply threads); -1 on success means "budget exhausted".
+// tikwmGet performs one paced tikwm GET and decodes the page, retrying
+// transient rate-limit (-1), HTTP 429/5xx, and transport faults within the
+// scan budget.
 func tikwmGet(ctx context.Context, client *http.Client, budget *int, path string, q url.Values) (tikwmCommentPage, error) {
-	if err := tikwmPace(ctx); err != nil {
-		return tikwmCommentPage{}, err
-	}
-	*budget--
+	var lastErr error
+	for attempt := 1; attempt <= tikwmMaxAttempts; attempt++ {
+		if *budget <= 0 {
+			if lastErr != nil {
+				return tikwmCommentPage{}, lastErr
+			}
+			return tikwmCommentPage{}, errTikTokCommentNotFound
+		}
+		if err := tikwmPace(ctx); err != nil {
+			return tikwmCommentPage{}, err
+		}
+		*budget--
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, tikwmAPIHost+path+"?"+q.Encode(), nil)
-	if err != nil {
-		return tikwmCommentPage{}, fmt.Errorf("building tikwm request: %w", err)
-	}
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36")
+		reqCtx, cancel := context.WithTimeout(ctx, tikwmRequestTimeout)
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, tikwmAPIHost+path+"?"+q.Encode(), nil)
+		if err != nil {
+			cancel()
+			return tikwmCommentPage{}, fmt.Errorf("building tikwm request: %w", err)
+		}
+		req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36")
 
-	resp, err := client.Do(req)
-	if err != nil {
-		return tikwmCommentPage{}, fmt.Errorf("tikwm request: %w", err)
-	}
-	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return tikwmCommentPage{}, fmt.Errorf("tikwm status %d", resp.StatusCode)
-	}
-	if readErr != nil {
-		return tikwmCommentPage{}, fmt.Errorf("reading tikwm body: %w", readErr)
-	}
+		resp, err := client.Do(req)
+		if err != nil {
+			cancel()
+			if ctx.Err() != nil {
+				return tikwmCommentPage{}, ctx.Err()
+			}
+			lastErr = fmt.Errorf("tikwm request: %w", err)
+			if attempt < tikwmMaxAttempts && *budget > 0 && waitContext(ctx, tikwmMinInterval) {
+				continue
+			}
+			return tikwmCommentPage{}, lastErr
+		}
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		resp.Body.Close()
+		cancel()
 
-	var parsed tikwmCommentPage
-	if err := json.Unmarshal(body, &parsed); err != nil {
-		return tikwmCommentPage{}, fmt.Errorf("decoding tikwm response: %w", err)
+		if resp.StatusCode != http.StatusOK {
+			lastErr = fmt.Errorf("tikwm status %d", resp.StatusCode)
+			if resp.StatusCode == http.StatusTooManyRequests {
+				tikwmNotifyRateLimit()
+			}
+			if isTransientHTTPStatus(resp.StatusCode) && attempt < tikwmMaxAttempts && *budget > 0 && waitContext(ctx, tikwmMinInterval) {
+				continue
+			}
+			return tikwmCommentPage{}, lastErr
+		}
+		if readErr != nil {
+			if ctx.Err() != nil {
+				return tikwmCommentPage{}, ctx.Err()
+			}
+			lastErr = fmt.Errorf("reading tikwm body: %w", readErr)
+			if attempt < tikwmMaxAttempts && *budget > 0 && waitContext(ctx, tikwmMinInterval) {
+				continue
+			}
+			return tikwmCommentPage{}, lastErr
+		}
+
+		var parsed tikwmCommentPage
+		if err := json.Unmarshal(body, &parsed); err != nil {
+			return tikwmCommentPage{}, fmt.Errorf("decoding tikwm response: %w", err)
+		}
+		if parsed.Code != 0 {
+			lastErr = fmt.Errorf("tikwm error %d: %s", parsed.Code, parsed.Msg)
+			if isTikwmRateLimit(parsed.Msg) {
+				tikwmNotifyRateLimit()
+			}
+			if isTransientTikwmError(parsed.Code, parsed.Msg) && attempt < tikwmMaxAttempts && *budget > 0 && waitContext(ctx, tikwmMinInterval) {
+				continue
+			}
+			return tikwmCommentPage{}, lastErr
+		}
+		return parsed, nil
 	}
-	if parsed.Code != 0 {
-		return tikwmCommentPage{}, fmt.Errorf("tikwm error %d: %s", parsed.Code, parsed.Msg)
-	}
-	return parsed, nil
+	return tikwmCommentPage{}, lastErr
 }
 
 // fetchTikTokComment locates one comment by id: first the top-level list
@@ -579,13 +788,16 @@ func sendCommentSingleImage(ctx context.Context, snd youtubeMediaSender, chatID 
 	return confirmSentMessage(m)
 }
 
-// downloadCommentImage fetches one comment image into workDir.
+// downloadCommentImage fetches one comment image into workDir with a
+// per-image timeout matching slideshowDownloadPerAttachment.
 func downloadCommentImage(ctx context.Context, client *http.Client, imageURL, path string) error {
 	parsed, err := url.Parse(imageURL)
 	if err != nil || parsed.Scheme != "https" || parsed.Host == "" || parsed.User != nil {
 		return fmt.Errorf("invalid image URL")
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, imageURL, nil)
+	imgCtx, cancel := context.WithTimeout(ctx, tikwmRequestTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(imgCtx, http.MethodGet, imageURL, nil)
 	if err != nil {
 		return fmt.Errorf("building image request: %w", err)
 	}
@@ -603,13 +815,14 @@ func downloadCommentImage(ctx context.Context, client *http.Client, imageURL, pa
 	}
 	written, copyErr := io.Copy(file, io.LimitReader(resp.Body, tiktokCommentMediaCap+1))
 	closeErr := file.Close()
-	if copyErr != nil {
-		return fmt.Errorf("downloading image: %w", copyErr)
-	}
-	if closeErr != nil {
-		return fmt.Errorf("closing image: %w", closeErr)
-	}
-	if written > tiktokCommentMediaCap {
+	if copyErr != nil || closeErr != nil || written > tiktokCommentMediaCap {
+		os.Remove(path)
+		if copyErr != nil {
+			return fmt.Errorf("downloading image: %w", copyErr)
+		}
+		if closeErr != nil {
+			return fmt.Errorf("closing image: %w", closeErr)
+		}
 		return fmt.Errorf("%w (%d bytes)", errTikTokImageTooLarge, tiktokCommentMediaCap)
 	}
 	return nil
@@ -848,7 +1061,9 @@ func processTikTokComment(
 	msgID := msg.GetMessageID()
 	threadID := msg.MessageThreadID
 
-	comment, err := fetchTikTokComment(ctx, client, videoURL, commentID)
+	fetchCtx, fetchCancel := context.WithTimeout(ctx, tiktokCommentFetchTimeout)
+	comment, err := fetchTikTokComment(fetchCtx, client, videoURL, commentID)
+	fetchCancel()
 	if err != nil {
 		log.Warn("tiktok comment: fetch failed",
 			"chat_id", chatID, "message_id", msgID, "comment_id", commentID, "error", err)
@@ -873,7 +1088,8 @@ func processTikTokComment(
 
 	replyTo := 0
 	if videos != nil {
-		if id, ok, ferr := videos.FindVideo(ctx, chatID, tiktokVideoID(videoURL)); ferr != nil {
+		videoCtx, videoCancel := context.WithTimeout(ctx, tiktokCommentVideoTimeout)
+		if id, ok, ferr := videos.FindVideo(videoCtx, chatID, tiktokVideoID(videoURL)); ferr != nil {
 			log.Warn("tiktok comment: video index lookup failed",
 				"chat_id", chatID, "error", ferr)
 		} else if ok {
@@ -884,17 +1100,20 @@ func processTikTokComment(
 			// carry it: post it first, then reply the comment to the
 			// fresh post. A media-bearing original is kept instead of
 			// being duplicated.
-			replyTo = postTikTokVideo(ctx, snd, log, workDir, chatID, threadID, videoURL, msg.From, owners, videos)
+			replyTo = postTikTokVideo(videoCtx, snd, log, workDir, chatID, threadID, videoURL, msg.From, owners, videos)
 		}
+		videoCancel()
 	}
 
-	sent, sendErr := sendTikTokComment(ctx, snd, client, workDir, chatID, threadID, caption, comment.Images, replyTo)
-	if sendErr != nil && replyTo != 0 {
+	sendCtx, sendCancel := context.WithTimeout(ctx, tiktokCommentSendTimeout)
+	sent, sendErr := sendTikTokComment(sendCtx, snd, client, workDir, chatID, threadID, caption, comment.Images, replyTo)
+	if sendErr != nil && replyTo != 0 && sendCtx.Err() == nil {
 		// Reply target gone (the repost was deleted): resend standalone.
 		log.Info("tiktok comment: reply send failed, resending standalone",
 			"chat_id", chatID, "message_id", msgID, "reply_to", replyTo, "error", sendErr)
-		sent, sendErr = sendTikTokComment(ctx, snd, client, workDir, chatID, threadID, caption, comment.Images, 0)
+		sent, sendErr = sendTikTokComment(sendCtx, snd, client, workDir, chatID, threadID, caption, comment.Images, 0)
 	}
+	sendCancel()
 	if sendErr != nil {
 		log.Warn("tiktok comment: quote send failed; leaving original intact",
 			"chat_id", chatID, "message_id", msgID, "error", sendErr)

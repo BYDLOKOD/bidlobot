@@ -95,20 +95,34 @@ func defaultFFprobeHasAudio(path string) bool {
 
 // --- Host detection ------------------------------------------------------
 
-// tiktokHosts is the exact set of TikTok hosts that carry video links.
-var tiktokHosts = map[string]struct{}{
-	"tiktok.com":    {},
-	"vm.tiktok.com": {},
-	"vt.tiktok.com": {},
-}
-
 // tiktokURLRe finds TikTok video URLs in text, anchored on text delimiters
 // so domains embedded inside another URL's path or query are not matched.
-var tiktokURLRe = regexp.MustCompile(`(?i)(?:^|[\s<>"'(\[])((?:https?://)?(?:www\.|m\.)?(?:(?:vm|vt)\.)?tiktok\.com[/\S]*[^\s<>"')\]]*)`)
+var tiktokURLRe = regexp.MustCompile(`(?i)(?:^|[\s<>"'(\[])((?:https?://)?(?:[a-z0-9-]+\.)?tiktok\.com[/\S]*[^\s<>"')\]]*)`)
 
-// isTikTokHost normalizes host and checks the exact allowlist.
+// isTikTokHost normalizes host and allows tiktok.com or any valid
+// single-label subdomain (*.tiktok.com, e.g. www/m/vm/vt/t/us).
 func isTikTokHost(host string) bool {
-	return hostAllowed(host, []string{"www.", "m.", "vm.", "vt."}, tiktokHosts)
+	host = strings.ToLower(strings.TrimSpace(host))
+	if h, _, ok := strings.Cut(host, ":"); ok {
+		host = h
+	}
+	if host == "tiktok.com" {
+		return true
+	}
+	label, ok := strings.CutSuffix(host, ".tiktok.com")
+	if !ok || label == "" || len(label) > 63 || strings.Contains(label, ".") {
+		return false
+	}
+	if label[0] == '-' || label[len(label)-1] == '-' {
+		return false
+	}
+	for i := 0; i < len(label); i++ {
+		c := label[i]
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' {
+			return false
+		}
+	}
+	return true
 }
 
 // validTikTokURL verifies scheme (http/https), absence of userinfo,
@@ -218,9 +232,11 @@ func downloadTikTokViaYtDlp(ctx context.Context, rawURL, workDir string) (string
 // links are queued for /flush.
 var ttSlot = make(chan struct{}, 2)
 
-// tiktokCommentTimeout bounds the wall-clock duration of one comment scan
-// and delivery so a slow upstream never keeps a goroutine alive indefinitely.
-const tiktokCommentTimeout = 90 * time.Second
+// tiktokCommentTimeout is the outer safety cap for one comment pipeline
+// (comment scan + optional video post + quote delivery). Individual phases
+// inside processTikTokComment enforce their own bounded sub-deadlines so a
+// long comment scan cannot starve postTikTokVideo.
+const tiktokCommentTimeout = 5 * time.Minute
 
 // tiktokReposter is the supergroup middleware. It mirrors youtubeSanitizer
 // structurally but runs the heavy download+upload asynchronously so it
@@ -255,17 +271,22 @@ func tiktokReposter(a *App) th.Handler {
 		snd := a.sanitizerSender()
 		select {
 		case ttSlot <- struct{}{}:
-			// Short links (vm./vt.) may hide a comment permalink behind their
-			// redirect (the app's share button on a comment produces exactly
-			// that). Resolve first, then dispatch: comment quote or video
-			// replay. Fire-and-forget either way - context.Background() is
-			// mandatory, the per-update ctx is cancelled when the handler
-			// returns.
+			// Short links (vm./vt./tiktok.com/t/) may hide a comment permalink
+			// behind their redirect (the app's share button on a comment
+			// produces exactly that). Resolve first via Location headers, then
+			// dispatch: comment quote or video replay. Fire-and-forget either
+			// way - context.Background() is mandatory, the per-update ctx is
+			// cancelled when the handler returns.
 			if isTikTokShortLink(tiktokURL) {
 				shared.Go(a.log, "tiktok-shortlink", func() {
 					defer func() { <-ttSlot }()
 					ctx := context.Background()
-					if final := resolveTikTokURL(ctx, tiktokShortlinkHTTPClient, tiktokURL); final != "" && validTikTokURL(final) {
+					final, rerr := resolveTikTokURLWithErr(ctx, tiktokShortlinkHTTPClient, tiktokURL)
+					if rerr != nil {
+						a.log.Warn("tiktok: shortlink resolve failed, falling back to video repost",
+							"chat_id", msg.Chat.ID, "url", tiktokURL, "error", rerr)
+					}
+					if final != "" && validTikTokURL(final) {
 						if videoURL, commentID, ok := tiktokCommentIDFromURL(final); ok {
 							cctx, cancel := context.WithTimeout(ctx, tiktokCommentTimeout)
 							defer cancel()

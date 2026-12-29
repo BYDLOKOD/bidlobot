@@ -36,9 +36,17 @@ message is counted before it is replaced.
 
 Scan `msg.Text`+`msg.Entities` and `msg.Caption`+`msg.CaptionEntities`
 (`url` and `text_link` entities - a `text_link` URL lives in
-`entity.URL`). Host ∈ {tiktok.com, vm.tiktok.com, vt.tiktok.com} with
-www./m./vm./vt. prefixes stripped and port dropped; scheme-less URLs
-are accepted (`ensureScheme`). Exclusions: `from == nil`, bot sender,
+`entity.URL`). Host is `tiktok.com` or any valid single-label
+`*.tiktok.com` subdomain (port dropped); scheme-less URLs are accepted
+(`ensureScheme`) and `http://` TikTok links upgrade to `https://`
+during shortlink resolution. Short links (`vm.tiktok.com`,
+`vt.tiktok.com`, `t.tiktok.com`, `tiktok.com/t/...`, and
+`/i18n/share/...`) are resolved step-by-step via
+`Location` headers without downloading the final `www.tiktok.com` HTML
+page so TLS-SNI filtering on `www.tiktok.com` never drops a
+`share_comment_id` redirect; `/video/`, `/photo/`, and mobile
+`/v/<id>.html` comment permalinks all route to the comment quote
+pipeline. Exclusions: `from == nil`, bot sender,
 anonymous admin, `sender_chat` (linked channel) - the same predicate
 family as stats counting - plus messages that already carry media
 natively (`Video`/`Animation`/`VideoNote`/`Document`, shared
@@ -103,10 +111,12 @@ every slide before one atomic rich-message send:
    through `downloadTikTokAudio` (50 MiB cap, `maxVideoSize`) and is
    never re-encoded. The batch deadline is
    `slideshowDownloadBudget(attachments)` - 30s base plus 30s per
-   attachment, matching `tiktokCommentHTTPClient`'s per-request
-   timeout. A fixed 120s budget could never cover 50 sequential
-   fetches, so large slideshows used to fail forever through `/flush`;
-   the scaled budget removes that class.
+   attachment, while each slide image is individually capped at 30s
+   (`downloadCommentImage`), the soundtrack is capped at 120s
+   (`downloadTikTokAudio`), and `ResponseHeaderTimeout` is 30s. A fixed
+   120s batch budget could never cover 50 sequential fetches, so large
+   slideshows used to fail forever through `/flush`; the scaled budget
+   removes that class.
 3. **Send**: one `SendSlideshow` rich message - all photos plus the
    original audio as a separate player. The audio starts on its own,
    with no autoplay sync to paging. The caption is the same attributed
@@ -136,9 +146,13 @@ Request shape: `GET {tikwmAPIHost}/api/?url=<link>` with a Chrome
 `User-Agent`, answer decoded from the `code`/`msg`/`data` envelope
 shared with the comment endpoints. `data.play` is the media URL,
 `data.size` the reported length, `data.images` the photo-post signal.
-Requests go through the shared `tikwmPace` limiter, so the mirror's
-free tier (about one request per second) sees one client for comments
-and downloads together.
+Requests go through the shared `tikwmPace` limiter (with rate-limit
+backoff and up to 3 attempts on transient `code=-1`/429/5xx/CDN resets),
+and the shared SSRF-hardened client uses `net.Dialer.Control` (RFC 6555
+Happy Eyeballs) plus `ResponseHeaderTimeout: 30s` with context-bounded
+streaming (`mirrorDownloadTimeout = 120s`) so large MP4 streams are
+never aborted at 30s. Comment quoting enforces separate per-phase
+timeouts (fetch 90s, optional video post 150s, quote delivery 60s).
 
 **Photo posts**. A `/photo/` post carries a non-empty `data.images`
 array and no usable video stream. Measured 2026-09-12: tikwm answers

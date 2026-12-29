@@ -933,3 +933,203 @@ func TestFetchTikTokCommentScansReplyThreads(t *testing.T) {
 		t.Fatalf("reply request = %q", stub.requests[1])
 	}
 }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestT1ResolveTikTokURLStopsAtCommentLocationWithoutFetchingFinalPage(t *testing.T) {
+	// Simulate an SNI-filtered ISP: vt.tiktok.com returns 302 Location to
+	// www.tiktok.com/@u/video/123?share_comment_id=999, and any attempt to
+	// connect to www.tiktok.com fails with TLS EOF.
+	var touchedFinal int
+	client := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			switch r.URL.Host {
+			case "vt.tiktok.com":
+				return &http.Response{
+					StatusCode: http.StatusFound,
+					Header: http.Header{
+						"Location": {"https://www.tiktok.com/@user/video/7684162107142720800?share_comment_id=999&share_app_id=1233"},
+					},
+					Body:    http.NoBody,
+					Request: r,
+				}, nil
+			case "www.tiktok.com":
+				touchedFinal++
+				return nil, errors.New("tls: unexpected EOF (SNI filtered)")
+			default:
+				return nil, fmt.Errorf("unexpected host %s", r.URL.Host)
+			}
+		}),
+	}
+
+	got := resolveTikTokURL(context.Background(), client, "https://vt.tiktok.com/ZSabc/")
+	want := "https://www.tiktok.com/@user/video/7684162107142720800?share_comment_id=999&share_app_id=1233"
+	if got != want {
+		t.Fatalf("resolveTikTokURL = %q, want %q", got, want)
+	}
+	if touchedFinal != 0 {
+		t.Fatalf("resolveTikTokURL contacted final www.tiktok.com page %d times, want 0", touchedFinal)
+	}
+
+	// Off-allowlist redirect Location must be rejected when using an allowlisted client.
+	offHostClient := &http.Client{
+		Transport: &safeRoundTripper{
+			hostAllowed: isTikTokHost,
+			base: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusFound,
+					Header: http.Header{
+						"Location": {"https://evil.example/@user/video/123?share_comment_id=999"},
+					},
+					Body:    http.NoBody,
+					Request: r,
+				}, nil
+			}),
+		},
+	}
+	if got := resolveTikTokURL(context.Background(), offHostClient, "https://vt.tiktok.com/ZSabc/"); got != "" {
+		t.Fatalf("off-host redirect must be rejected, got %q", got)
+	}
+
+	// Multi-hop redirect through t.tiktok.com must succeed and stop at comment Location.
+	multiHopClient := &http.Client{
+		Transport: &safeRoundTripper{
+			hostAllowed: isTikTokHost,
+			base: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				switch r.URL.Host {
+				case "vt.tiktok.com":
+					return &http.Response{
+						StatusCode: http.StatusFound,
+						Header:     http.Header{"Location": {"https://t.tiktok.com/i18n/share/video/7684162107142720800"}},
+						Body:       http.NoBody,
+						Request:    r,
+					}, nil
+				case "t.tiktok.com":
+					return &http.Response{
+						StatusCode: http.StatusFound,
+						Header:     http.Header{"Location": {"https://www.tiktok.com/@u/video/7684162107142720800?share_comment_id=555"}},
+						Body:       http.NoBody,
+						Request:    r,
+					}, nil
+				default:
+					return nil, fmt.Errorf("unexpected host %s", r.URL.Host)
+				}
+			}),
+		},
+	}
+	if got := resolveTikTokURL(context.Background(), multiHopClient, "http://vt.tiktok.com/ZSabc/"); got != "https://www.tiktok.com/@u/video/7684162107142720800?share_comment_id=555" {
+		t.Fatalf("multi-hop http->https resolve = %q", got)
+	}
+}
+
+func TestT2ShortLinksSlashTAndMobileVAndPhotoComments(t *testing.T) {
+	// /t/ short links must be detected as short links so comment redirects resolve.
+	for _, u := range []string{
+		"https://www.tiktok.com/t/ZT8abcdef/",
+		"https://tiktok.com/t/ZT8abcdef",
+		"https://m.tiktok.com/t/ZT8abcdef/",
+	} {
+		if !isTikTokShortLink(u) {
+			t.Errorf("isTikTokShortLink(%q) = false, want true", u)
+		}
+	}
+
+	// Single-label *.tiktok.com subdomains allowed, lookalike domains rejected.
+	for _, h := range []string{"tiktok.com", "www.tiktok.com", "t.tiktok.com", "us.tiktok.com", "vt.tiktok.com"} {
+		if !isTikTokHost(h) {
+			t.Errorf("isTikTokHost(%q) = false, want true", h)
+		}
+	}
+	for _, h := range []string{"eviltiktok.com", "tiktok.com.ru", "a.b.tiktok.com", "-bad.tiktok.com", ".tiktok.com"} {
+		if isTikTokHost(h) {
+			t.Errorf("isTikTokHost(%q) = true, want false", h)
+		}
+	}
+
+	// Mobile /v/<id>.html and /photo/<id> comment links must extract videoURL + commentID + videoID.
+	videoURL, cid, ok := tiktokCommentIDFromURL("https://m.tiktok.com/v/7684162107142720800.html?share_comment_id=42")
+	if !ok || cid != "42" || tiktokVideoID(videoURL) != "7684162107142720800" {
+		t.Fatalf("mobile /v/ comment = (%q, %q, %v), videoID=%q", videoURL, cid, ok, tiktokVideoID(videoURL))
+	}
+
+	photoURL, pcid, pok := tiktokCommentIDFromURL("https://www.tiktok.com/@u/photo/7684162107142720800?comment_id=99")
+	if !pok || pcid != "99" || tiktokVideoID(photoURL) != "7684162107142720800" {
+		t.Fatalf("photo comment = (%q, %q, %v), videoID=%q", photoURL, pcid, pok, tiktokVideoID(photoURL))
+	}
+}
+
+func TestT4TikwmGetRetriesTransientRateLimit(t *testing.T) {
+	var attempts int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts++
+		switch attempts {
+		case 1:
+			_, _ = w.Write([]byte(`{"code":-1,"msg":"Free Api Limit: 1 request/second."}`))
+		case 2:
+			w.WriteHeader(http.StatusServiceUnavailable)
+		default:
+			_, _ = w.Write([]byte(tikwmPage([]tikwmComment{ttComment("42", "u", "ok")}, 1, false)))
+		}
+	}))
+	defer srv.Close()
+	prevHost, prevInterval, prevClient := tikwmAPIHost, tikwmMinInterval, tiktokCommentHTTPClient
+	tikwmAPIHost, tikwmMinInterval, tiktokCommentHTTPClient = srv.URL, 0, srv.Client()
+	t.Cleanup(func() { tikwmAPIHost, tikwmMinInterval, tiktokCommentHTTPClient = prevHost, prevInterval, prevClient })
+
+	got, err := fetchTikTokComment(context.Background(), srv.Client(), "https://www.tiktok.com/@u/video/1", "42")
+	if err != nil {
+		t.Fatalf("fetchTikTokComment should retry transient -1/503, got err = %v", err)
+	}
+	if got.ID != "42" || attempts != 3 {
+		t.Fatalf("got=%+v attempts=%d, want id=42 attempts=3", got, attempts)
+	}
+}
+
+func TestT6ProcessTikTokCommentGivesVideoPostOwnBudget(t *testing.T) {
+	// Simulate comment scan finishing right before fetch deadline expires:
+	// postTikTokVideo must still receive an active context with sufficient remaining budget.
+	origDownload := downloadTikTokVideo
+	var dlDeadline time.Time
+	var dlHasDeadline bool
+	var dlErr error
+	downloadTikTokVideo = func(ctx context.Context, _, workDir string) (string, error) {
+		dlDeadline, dlHasDeadline = ctx.Deadline()
+		dlErr = ctx.Err()
+		p := filepath.Join(workDir, "video.mp4")
+		if err := os.WriteFile(p, []byte("fake mp4"), 0o644); err != nil {
+			return "", err
+		}
+		return p, nil
+	}
+	t.Cleanup(func() { downloadTikTokVideo = origDownload })
+
+	prevFetchTO := tiktokCommentFetchTimeout
+	tiktokCommentFetchTimeout = 150 * time.Millisecond
+	t.Cleanup(func() { tiktokCommentFetchTimeout = prevFetchTO })
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		time.Sleep(110 * time.Millisecond)
+		_, _ = w.Write([]byte(tikwmPage([]tikwmComment{ttComment("42", "u", "hi")}, 1, false)))
+	}))
+	defer srv.Close()
+	prevHost, prevInterval, prevClient := tikwmAPIHost, tikwmMinInterval, tiktokCommentHTTPClient
+	tikwmAPIHost, tikwmMinInterval, tiktokCommentHTTPClient = srv.URL, 0, srv.Client()
+	t.Cleanup(func() { tikwmAPIHost, tikwmMinInterval, tiktokCommentHTTPClient = prevHost, prevInterval, prevClient })
+
+	snd := newRecCommentSender()
+	videos := &recVideoIndex{}
+	processTikTokComment(context.Background(), snd, discardLogger(), srv.Client(), nil, videos,
+		ttCommentMsg(), "https://www.tiktok.com/@u/video/777", "42")
+
+	if dlErr != nil {
+		t.Fatalf("postTikTokVideo received cancelled/expired ctx: %v", dlErr)
+	}
+	if !dlHasDeadline || time.Until(dlDeadline) < 5*time.Second {
+		t.Fatalf("postTikTokVideo must get its own generous deadline, has=%v remaining=%v", dlHasDeadline, time.Until(dlDeadline))
+	}
+	if len(snd.Videos) != 1 || len(snd.Messages) != 1 || snd.Messages[0].ReplyParameters == nil || snd.Messages[0].ReplyParameters.MessageID != 501 {
+		t.Fatalf("expected video + reply, videos=%d messages=%+v", len(snd.Videos), snd.Messages)
+	}
+}

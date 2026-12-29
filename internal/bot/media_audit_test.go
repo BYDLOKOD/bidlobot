@@ -743,3 +743,17 @@ func TestM11ZeroMessageIDGuardsInCommentAndXPostAndCooldownThreadID(t *testing.T
 		t.Fatalf("cooldown notice did not preserve MessageThreadID 17: %+v", snd.Messages)
 	}
 }
+
+func TestT5SafeDialControlBlocksPrivateAllowsPublic(t *testing.T) {
+	for _, addr := range []string{"127.0.0.1:443", "[::1]:443", "10.0.0.5:443", "192.168.0.1:443", "100.64.0.1:443", "169.254.169.254:80"} {
+		err := safeDialControl("tcp4", addr, nil)
+		if err == nil || !strings.Contains(err.Error(), "ssrf:") {
+			t.Fatalf("safeDialControl(%q) = %v, want ssrf error", addr, err)
+		}
+	}
+	for _, addr := range []string{"8.8.8.8:443", "1.1.1.1:443", "[2606:4700:4700::1111]:443"} {
+		if err := safeDialControl("tcp", addr, nil); err != nil {
+			t.Fatalf("safeDialControl(%q) = %v, want nil", addr, err)
+		}
+	}
+}

@@ -102,43 +102,42 @@ func isDisallowedIP(addr netip.Addr) bool {
 	return false
 }
 
-// safeDialContext resolves host via DNS, verifies every returned address is
-// a public unicast IP, and dials the validated IP literal directly (eliminating
-// DNS-rebinding TOCTOU between validation and connect).
+// safeDialControl inspects the resolved IP literal immediately before
+// connect(2) inside net.Dialer so SSRF protection has zero DNS-rebinding
+// TOCTOU while keeping Go's full RFC 6555 Happy Eyeballs and multi-IP
+// deadline splitting intact.
+func safeDialControl(_, address string, _ syscall.RawConn) error {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return fmt.Errorf("ssrf: invalid dial address %q: %w", address, err)
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		return fmt.Errorf("ssrf: non-IP dial address %q: %w", address, err)
+	}
+	if isDisallowedIP(ip) {
+		return fmt.Errorf("ssrf: disallowed IP %s", ip)
+	}
+	return nil
+}
+
+// safeDialContext connects only to public unicast IPs using net.Dialer's
+// native Happy Eyeballs (RFC 6555) and per-socket Control validation.
 func safeDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
-	host, port, err := net.SplitHostPort(addr)
+	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
 		return nil, fmt.Errorf("ssrf: invalid dial address %q: %w", addr, err)
 	}
-	if ip, parseErr := netip.ParseAddr(host); parseErr == nil {
-		if isDisallowedIP(ip) {
-			return nil, fmt.Errorf("ssrf: disallowed IP %s", ip)
-		}
-		d := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
-		return d.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
+	if ip, parseErr := netip.ParseAddr(host); parseErr == nil && isDisallowedIP(ip) {
+		return nil, fmt.Errorf("ssrf: disallowed IP %s", ip)
 	}
-	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
-	if err != nil {
-		return nil, err
+	d := &net.Dialer{
+		Timeout:       15 * time.Second,
+		KeepAlive:     30 * time.Second,
+		FallbackDelay: 300 * time.Millisecond,
+		Control:       safeDialControl,
 	}
-	if len(ips) == 0 {
-		return nil, fmt.Errorf("ssrf: host %q resolved to no addresses", host)
-	}
-	for _, ip := range ips {
-		if isDisallowedIP(ip) {
-			return nil, fmt.Errorf("ssrf: host %q resolved to disallowed IP %s", host, ip)
-		}
-	}
-	d := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
-	var lastErr error
-	for _, ip := range ips {
-		conn, dialErr := d.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
-		if dialErr == nil {
-			return conn, nil
-		}
-		lastErr = dialErr
-	}
-	return nil, lastErr
+	return d.DialContext(ctx, network, addr)
 }
 
 type safeRoundTripper struct {
@@ -177,6 +176,7 @@ func newSafeHTTPClient(timeout time.Duration, hostAllowed func(host string) bool
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.Proxy = nil
 	tr.DialContext = safeDialContext
+	tr.ResponseHeaderTimeout = 30 * time.Second
 	return &http.Client{
 		Timeout: timeout,
 		Transport: &safeRoundTripper{
