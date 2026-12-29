@@ -14,6 +14,20 @@ name: publish
 on:
   push:
     branches: [master]
+    paths-ignore:
+      - 'README.md'
+      - 'CLAUDE.md'
+      - 'AGENTS.md'
+      - '00_index.md'
+      - 'TZ.md'
+      - 'TODO.md'
+      - 'card.json'
+      - 'ledger.jsonl'
+      - 'questions.md'
+      - 'docs/**'
+      - 'tasks/**'
+      - 'scenarios/**'
+      - '.gitignore'
   workflow_dispatch: {}
 
 permissions:

@@ -6,33 +6,33 @@
 ![Storage bbolt](https://img.shields.io/badge/storage-bbolt-555555)
 ![GHCR](https://img.shields.io/badge/image-ghcr.io%2Fbydlokod%2Fbidlobot-2496ED?logo=docker&logoColor=white)
 
-Telegram-бот для IT-сообществ в супергруппах: один Go-бинарник, встроенная БД `bbolt`, long-polling и один non-root контейнер (`tini` + `yt-dlp` + `ffmpeg` + `omp`).
+Telegram bot for IT-community supergroups: single Go binary, embedded `bbolt` database, long-polling, and a single non-root container (`tini` + `yt-dlp` + `ffmpeg` + `omp`).
 
 > [!NOTE]
-> В боте нет и не планируется DM-модерация (`/warn`, `/mute`, `/ban`, `/cleanup`, `/import`), провайдер GLM, анкеты/профили и сайдкар `xshot`. Реакции и сообщения пассивно учитываются в статистике и репутации.
+> There is **no moderation surface** in BidloBot — DM moderation (`/warn`, `/mute`, `/ban`, `/cleanup`, `/import`), the GLM provider, bio/profile FSM, and the `xshot` sidecar were permanently retired. Reactions and messages passively feed statistics and reputation.
 
 ---
 
-## Возможности
+## Capabilities
 
-| Раздел | Команды и поведение | Доступ |
+| Area | Commands & behavior | Access |
 |---|---|---|
-| **Статистика** | `/stats`, `/stats top`, `/stats today`, `/stats month [YYYY-MM]`, `/stats months`, `/stats @user` — счётчики за всё время, день (МСК) и помесячные номинации | Все в супергруппе |
-| **Репутация** | `/praise @user`, `/roast @user`, `/rep`, `/reptop` + реакции `👍` (`+rep`) и `👎`/`🤡` (`-rep`) с батчингом, цитатой и ссылкой на сообщение | Все в супергруппе |
-| **Мини-игры** | `/dice`, `/battle X Y`, `/quiz`, `/trivia`, `/poll Q \| a \| b`, `/8ball`, `/guess`, `/hangman`, `/duel @user` | Все (пер-пользовательский кулдаун) |
-| **Каталог рефок** | `/refs` (`/ref`), `/refreg` (`/ref-reg`), `/refreport ID` — чат-скоуп каталог реферальных ссылок с защитой от дублей | Все; `/refreport` — админы |
-| **YouTube** | Очистка трекинг-параметров `si=` и `is=` (copy-then-delete с сохранением сущностей; блоки `code`/`pre` не трогает) | Пассивно в супергруппе |
-| **TikTok** | Репост видео (`tikwm` → `yt-dlp`), фото-слайдшоу со звуком и цитирование комментариев по ссылке; ограничение слотов (`ttSlot`) и перенос сбоев в `/flush` | Пассивно в супергруппе |
-| **Instagram** | Репост reels/постов через `yt-dlp` (опционально `INSTAGRAM_PROXY` / `INSTAGRAM_COOKIES`), ограничение слотов (`igSlot`) и очередь `/flush` | Пассивно в супергруппе |
-| **X / Twitter** | Односообщенческий репост (текст + фото/видео + каноническая ссылка) через FixTweet API с автопереводом не-ru/en постов на русский | Пассивно в супергруппе |
-| **Суммаризация** | `/summarize [N] [вопросы]` (алиас `/итог`) — сводка последних сообщений из RAM-буфера через `omp` (DeepSeek V4 Flash) с оценкой стоимости | Админы супергруппы |
-| **Очередь повторов** | `/flush` — повтор своих отложенных задач TikTok / Instagram / `/summarize` (TTL 48 ч) | Все в супергруппе |
-| **Инлайн-меню** | `@bidlobot ...` — лаунчер игр/статистики + нативные меню `inactive` (неактивные участники для админов) и `professions` (справочник профессий и стеков) | Инлайн |
-| **Допуск и приветствие** | Owner-gate по `BOT_OWNER_ID` (чужие добавления вызывают `LeaveChat`), опциональная математическая капча (`CAPTCHA_ENABLED`) и поздравления с днём рождения (`BIRTHDAY_ENABLED`) | Системно / владелец (`/chats` в ЛС) |
+| **Statistics** | `/stats`, `/stats top`, `/stats today`, `/stats month [YYYY-MM]`, `/stats months`, `/stats @user` — lifetime, daily (MSK), and monthly nominations | Everyone in supergroup |
+| **Reputation** | `/praise @user`, `/roast @user`, `/rep`, `/reptop` + `👍` (`+rep`) and `👎`/`🤡` (`-rep`) reactions batched with quote and permalink | Everyone in supergroup |
+| **Mini-games** | `/dice`, `/battle X Y`, `/quiz`, `/trivia`, `/poll Q \| a \| b`, `/8ball`, `/guess`, `/hangman`, `/duel @user` | Everyone (per-user cooldown) |
+| **Referral catalog** | `/refs` (`/ref`), `/refreg` (`/ref-reg`), `/refreport ID` — chat-scoped referral catalog with duplicate/fuzzy matching | Everyone; `/refreport` admins |
+| **YouTube** | Strips `si=` and `is=` share-tracking params (entity-preserving copy-then-delete; leaves `code`/`pre` spans untouched) | Passive in supergroup |
+| **TikTok** | Video repost (`tikwm` → `yt-dlp`), photo slideshows with original audio, and comment quoting; bounded `ttSlot` concurrency and `/flush` retries | Passive in supergroup |
+| **Instagram** | Reel/post video repost via `yt-dlp` (optional `INSTAGRAM_PROXY` / `INSTAGRAM_COOKIES`), bounded `igSlot` concurrency, and `/flush` retries | Passive in supergroup |
+| **X / Twitter** | Single-message repost (text + photos/videos + canonical link) via FixTweet API with Russian auto-translation for non-ru/en posts | Passive in supergroup |
+| **Summarization** | `/summarize [N] [questions]` (alias `/итог`) — RAM-window digest via `omp` (DeepSeek V4 Flash) with estimated cost footer | Supergroup admins |
+| **Deferred retries** | `/flush` — replay your failed TikTok / Instagram exports and `/summarize` calls (48h TTL) | Everyone in supergroup |
+| **Inline menus** | `@bidlobot ...` — read-only games/stats launcher + native `inactive` (chat admins) and `professions` (directory & tech stacks) menus | Inline |
+| **Admission & greetings** | Owner-only installation gate (`BOT_OWNER_ID`, unauthorized adds trigger `LeaveChat`), opt-in math captcha (`CAPTCHA_ENABLED`), and birthday greetings (`BIRTHDAY_ENABLED`) | System / owner (`/chats` in DM) |
 
 ---
 
-## Архитектура
+## Architecture
 
 ```mermaid
 flowchart LR
@@ -48,27 +48,27 @@ flowchart LR
     OBS --> DB
 ```
 
-- **Принцип репоста:** сначала подтверждённая отправка (`MessageID > 0`), затем удаление оригинала; при сбое исходное сообщение остаётся на месте.
-- **Защита от SSRF и утечек:** медиа-клиенты блокируют приватные/loopback/link-local/CGNAT IP на этапе `DialContext` и проверяют схему/allowlist на каждом редиректе; подпроцессы (`omp`, `yt-dlp`, `ffprobe`) работают в отдельных process-группах с жёстким таймаутом и очищенным окружением.
-- **Темы форумов:** ответы, репосты, `/summarize`, `/flush` и уведомления кулдауна сохраняют `MessageThreadID`.
+- **Repost-then-delete:** originals are deleted only after a confirmed Telegram send (`MessageID > 0`); any failure leaves the original intact.
+- **SSRF & subprocess hardening:** outbound media HTTP clients block loopback/private/link-local/CGNAT IPs in `DialContext` and validate HTTPS/allowlists on every redirect hop; `omp`, `yt-dlp`, and `ffprobe` run in isolated process groups (`Setpgid`) with hard timeouts and stripped secrets.
+- **Forum topics:** reposts, declines, `/summarize`, `/flush`, and cooldown notices preserve `MessageThreadID`.
 
 ---
 
-## Быстрый старт
+## Quick Start
 
 > [!IMPORTANT]
-> Для работы контентных пайплайнов (YouTube, TikTok, Instagram, X, `/summarize`) отключите режим приватности в `@BotFather`: `/setprivacy` → **Disable**, затем **удалите и заново добавьте бота** в чат (Telegram кэширует флаг при добавлении).
+> Content pipelines (YouTube, TikTok, Instagram, X, `/summarize`) require full message visibility. In `@BotFather`, run `/setprivacy` → **Disable**, then **remove and re-add the bot** to every chat (Telegram caches privacy mode at join time).
 
 > [!WARNING]
-> Telegram допускает только один активный `getUpdates` поллер на один токен. Остановите продакшен-инстанс перед локальным запуском с тем же `TG_BOT_TOKEN`.
+> Telegram allows only one active `getUpdates` poller per bot token. Stop any production instance before running locally with the same `TG_BOT_TOKEN`.
 
-### Локальный запуск
+### Local Development
 
-Требуются Go 1.26+, `yt-dlp`, `ffmpeg`/`ffprobe` и `omp` в `PATH`:
+Requires Go 1.26+, `yt-dlp`, `ffmpeg`/`ffprobe`, and `omp` on `PATH`:
 
 ```bash
 cp .env.example .env
-# Заполните TG_BOT_TOKEN, BOT_OWNER_ID и DEEPSEEK_API_KEY
+# Fill in TG_BOT_TOKEN, BOT_OWNER_ID, and DEEPSEEK_API_KEY
 set -a && source .env && set +a
 
 go run ./cmd/bidlobot --check-config
@@ -79,89 +79,93 @@ go run ./cmd/bidlobot
 
 ```bash
 cp deploy/env.example ./env
-# Заполните TG_BOT_TOKEN и BOT_OWNER_ID (DEEPSEEK_API_KEY передаётся из окружения хоста)
+# Fill in TG_BOT_TOKEN and BOT_OWNER_ID (DEEPSEEK_API_KEY is passed from host env)
 
 docker compose build
 docker compose up -d
 docker compose logs -f bot
 ```
 
-Контейнер работает от пользователя `bidlobot` (`UID 65532`) с `tini` в роли PID 1, хранит `bbolt` в volume `bidlobot-data` и слушает `/health`, `/livez`, `/version` только внутри контейнера (порт `8080` наружу не пробрасывается).
+The runtime container runs non-root as `bidlobot` (`UID 65532`) with `tini` as PID 1, stores `bbolt` in the `bidlobot-data` named volume, and binds `/health`, `/livez`, and `/version` on container loopback only (port `8080` is not published to the host).
 
 ---
 
-## Конфигурация
+## Configuration
 
 <details>
-<summary>Полный список переменных окружения (обязательные и опциональные)</summary>
+<summary>Full environment variable reference</summary>
 
-| Переменная | Обязательна | По умолчанию | Описание |
+| Variable | Required | Default | Description |
 |---|---|---|---|
-| `TG_BOT_TOKEN` | Да | — | Токен бота от `@BotFather` (`\d+:[A-Za-z0-9_-]{35,}`) |
-| `BOT_OWNER_ID` | Да | — | Положительный Telegram user ID владельца (допуск бота в чаты и `/chats`) |
-| `DEEPSEEK_API_KEY` | Для `/summarize` | — | Ключ для CLI `omp` (Go-бинарник его не парсит и не логирует) |
-| `DB_PATH` | Нет | `./data` (`/var/lib/bidlobot` в образе) | Директория базы `bbolt` |
-| `LOG_LEVEL` | Нет | `info` | `debug` \| `info` \| `warn` \| `error` |
-| `HEALTH_PORT` | Нет | `8080` | Порт `/health`, `/livez`, `/version` (`0` отключает сервер) |
-| `PI_BINARY` | Нет | `omp` | Путь или имя бинарника Pi/OMP для `/summarize` |
-| `PI_MODEL` | Нет | `deepseek/deepseek-v4-flash` | Селектор модели для `omp` |
-| `CAPTCHA_ENABLED` | Нет | `false` | Включить математическую капчу для новых участников (`true`/`false`/`1`/`0`) |
-| `CAPTCHA_TIMEOUT` | Нет | `1m` | Окно ответа на капчу (`1m..30m`) |
-| `BIRTHDAY_ENABLED` | Нет | `false` | Ежедневные поздравления в 10:00 МСК по `ChatFullInfo.birthdate` |
-| `INSTAGRAM_PROXY` | Нет | — | Прокси для `yt-dlp` (например, `socks5h://127.0.0.1:1080`) |
-| `INSTAGRAM_COOKIES` | Нет | — | Путь к Netscape cookie jar для Instagram (должен существовать на старте) |
+| `TG_BOT_TOKEN` | Yes | — | Bot token from `@BotFather` (`\d+:[A-Za-z0-9_-]{35,}`) |
+| `BOT_OWNER_ID` | Yes | — | Positive Telegram user ID of the owner (admission gate & `/chats`) |
+| `DEEPSEEK_API_KEY` | For `/summarize` | — | Provider credential read directly by `omp` (never parsed or logged by Go) |
+| `DB_PATH` | No | `./data` (`/var/lib/bidlobot` in image) | `bbolt` data directory |
+| `LOG_LEVEL` | No | `info` | `debug` \| `info` \| `warn` \| `error` |
+| `HEALTH_PORT` | No | `8080` | `/health`, `/livez`, `/version` port (`0` disables listener) |
+| `PI_BINARY` | No | `omp` | Pi/OMP executable name or path for `/summarize` |
+| `PI_MODEL` | No | `deepseek/deepseek-v4-flash` | Fully qualified model selector for `omp` |
+| `CAPTCHA_ENABLED` | No | `false` | Enable new-member math captcha (`true`/`false`/`1`/`0`) |
+| `CAPTCHA_TIMEOUT` | No | `1m` | Captcha answer window (`1m..30m`) |
+| `BIRTHDAY_ENABLED` | No | `false` | Daily 10:00 MSK greetings via `ChatFullInfo.birthdate` |
+| `INSTAGRAM_PROXY` | No | — | Optional `yt-dlp` proxy (e.g. `socks5h://127.0.0.1:1080`) |
+| `INSTAGRAM_COOKIES` | No | — | Optional Netscape cookie jar path (must exist at startup) |
 
-Полные шаблоны: [.env.example](.env.example) и [deploy/env.example](deploy/env.example).
+Templates: [.env.example](.env.example) and [deploy/env.example](deploy/env.example).
 
 </details>
 
 ---
 
-## Деплой, CI/CD и бэкапы
+## CI/CD, Production Deploy & Backups
 
-- **CI ([ci.yml](.github/workflows/ci.yml)):** `gofmt`, `go vet`, `go test -race -cover`, `go build`, `docs/llm/validate.sh`, сборка Docker-образа + `--check-config` smoke и `gitleaks`. Все GitHub Actions закреплены по commit SHA.
-- **Production GitOps ([publish.yml](.github/workflows/publish.yml)):** при пуше в `master` запускается сериализованная цепочка `test (-race)` → `image (ghcr.io/bydlokod/bidlobot:master-<sha>)` → `smoke + cosign (keyless OIDC)` → обновление `newTag` и `digest` в ветке `gitops` → Flux перекатывает pod в k3s.
-- **Резервное копирование ([deploy/backup.sh](deploy/backup.sh)):** использует `flock`, `EXIT`-trap для гарантированного перезапуска `bot` при любом сбое, `sync` и безопасную ротацию файлов с NUL-разделителями.
+- **CI ([ci.yml](.github/workflows/ci.yml)):** `gofmt`, `go vet`, `go test -race -cover`, `go build`, `docs/llm/validate.sh`, Docker build + `--check-config` smoke, and `gitleaks`. All GitHub Actions are SHA-pinned.
+- **GitOps Release ([publish.yml](.github/workflows/publish.yml)):** pushes to `master` (excluding docs-only commits) run a serialized linear chain: `test (-race)` → `image (ghcr.io/bydlokod/bidlobot:master-<sha>)` → `smoke + cosign (keyless OIDC)` → digest-pinned bump on the `gitops` branch → Flux reconciles the k3s deployment.
+- **Host Backups ([deploy/backup.sh](deploy/backup.sh)):** `flock`-guarded stop → `cp` → `sync` → `mv` → start with an `EXIT` trap guaranteeing bot restart on any error and NUL-delimited retention rotation.
 
 ---
 
-## Разработка и структура
+## Development & Layout
 
 ```bash
 gofmt -l cmd/ internal/
 go vet ./...
-go test -race -count=1 ./...        # 23 активных пакета (21 с тестами)
-bash docs/llm/validate.sh           # проверка ссылок, frontmatter и актуальности спецификаций
+go test -race -count=1 ./...        # 23 active packages (21 with tests)
+bash docs/llm/validate.sh           # docs links, frontmatter, and staleness check
 shellcheck deploy/backup.sh docs/llm/validate.sh
 ```
 
 <details>
-<summary>Структура репозитория</summary>
+<summary>Repository layout</summary>
 
 ```text
 cmd/
-  bidlobot/          точка входа, строгая валидация конфига, wiring и shutdown
+  bidlobot/          entrypoint, strict config validation, wiring, graceful shutdown
 internal/
-  bot/               роутинг, middleware, контент-пайплайны, игры, репутация, рефки, капча, /flush, inline
+  bot/               routing, middleware, media pipelines, games, reputation, referrals, captcha, /flush, inline
   domain/            birthday, captcha, membership, monthstats, referral, reputation, stats, summarize
   games/             battle, dice, duel, guess, hangman, quiz
-  shared/            admin cache, format, safe goroutines, ratelimit, retry, tgclient
-  storage/           bbolt-репозитории, ключи, аддитивная миграция MigrateChatID
-  testutil/          MockAPI и фабрики обновлений
-  text/              единый каталог русских сообщений
+  shared/            admin cache, formatting, panic-safe goroutines, ratelimit, retry, tgclient
+  storage/           bbolt repos, key layout, additive MigrateChatID
+  testutil/          MockAPI and update factories
+  text/              centralized Russian user-facing strings
 deploy/
-  backup.sh          хостовый бэкап bbolt (flock + trap + ротация)
-  env.example        шаблон env для деплоя
+  backup.sh          host-side bbolt backup script (flock + trap + rotation)
+  env.example        production env template
 docs/
   contracts/         judge_manifest.md, function_map.md, audit_findings.md
-  llm/               актуальные доменные спецификации и devlog (00_index.md)
+  llm/               domain specs and devlog (00_index.md)
 ```
 
 </details>
 
-### Документация
+### Reference Docs
 
-- [docs/llm/00_index.md](docs/llm/00_index.md) — оглавление доменных спецификаций и devlog
-- [docs/llm/60_architecture.md](docs/llm/60_architecture.md) — слои, порядок middleware, схема `bbolt`, инварианты и матрица сбоев
-- [docs/llm/70_deployment.md](docs/llm/70_deployment.md) — k3s/Flux GitOps, Docker Compose, env, healthcheck и откат
-- [TZ.md](TZ.md) и [00_index.md](00_index.md) — требования и RDD-контур проекта
+- [docs/llm/00_index.md](docs/llm/00_index.md) — domain specifications and devlog index
+- [docs/llm/60_architecture.md](docs/llm/60_architecture.md) — composition, middleware order, `bbolt` schema, invariants, and failure matrix
+- [docs/llm/70_deployment.md](docs/llm/70_deployment.md) — k3s/Flux GitOps, Docker Compose, env vars, healthcheck, and rollback
+- [TZ.md](TZ.md) & [00_index.md](00_index.md) — RDD specification and verification index
+
+## License
+
+Internal.
