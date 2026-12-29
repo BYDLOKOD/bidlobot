@@ -281,8 +281,8 @@ captcha), `message_reaction` (membership + battle + reputation report),
 | Instagram login-walled or rate-limited answer | `instagram_repost.go` | retryable: the full ladder, then the deferred queue (`/flush` retries with the same proxy/cookies) |
 | Instagram 4xx send rejection (too large, forbidden) | `instagram_repost.go` | public decline note; original kept; never queued |
 | Instagram transient send failure (transport, 429, 5xx) | `instagram_repost.go` | enqueue to the deferred queue; `/flush` replays it |
-| Spotify metadata/audio unavailable | `spotify.go` | oEmbed 4xx/empty title or yt-dlp "No results"/unavailable markers -> catalogue decline, never queued |
-| Spotify metadata/download transient failure | `spotify.go` | oEmbed network/429/5xx or yt-dlp transport failure -> deferred queue (`spotify`), `/flush` retries metadata+download+upload |
+| Spotify metadata/audio unavailable | `spotify.go` | oEmbed/embed 4xx, empty title/embed metadata or yt-dlp "No results"/unavailable markers -> catalogue decline, never queued |
+| Spotify metadata/download transient failure | `spotify.go` | oEmbed/embed network/429/5xx/missing metadata or yt-dlp transport failure -> deferred queue (`spotify`), `/flush` retries metadata+download+upload |
 | Spotify audio over 50 MiB or 4xx send refusal | `spotify.go` | catalogue decline, original kept, never queued |
 | Spotify transient send failure (transport, 429, 5xx) | `spotify.go` | deferred queue; `/flush` replays the whole download->upload->delete cycle |
 | xpost any failure | `xpost.go` | decline note; original kept (never deleted) |

@@ -195,6 +195,69 @@ func TestFetchSpotifyMetaParsesOEmbed(t *testing.T) {
 	}
 }
 
+func TestFetchSpotifyMetaFallsBackToEmbedArtist(t *testing.T) {
+	const title = `Операция "Преемник"`
+	const artist = "Валентин Дядька"
+	client := spotifyTestHTTPClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/oembed":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"title":"Операция \"Преемник\""}`))
+		case "/embed/track/" + testTrackID:
+			_, _ = w.Write([]byte(`<html><script id="__NEXT_DATA__" type="application/json">` +
+				`{"props":{"pageProps":{"state":{"data":{"entity":{"name":"Операция \"Преемник\"","title":"Операция \"Преемник\"",` +
+				`"artists":[{"name":"Валентин Дядька"}]}}}}}}</script></html>`))
+		default:
+			t.Errorf("unexpected path %q", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	meta, err := fetchSpotifyMeta(context.Background(), client, testTrackID)
+	if err != nil {
+		t.Fatalf("fetchSpotifyMeta: %v", err)
+	}
+	if meta.Title != title || meta.Artist != artist {
+		t.Fatalf("meta = %+v, want title %q artist %q", meta, title, artist)
+	}
+	if got := meta.query(); got != artist+" - "+title {
+		t.Errorf("query = %q", got)
+	}
+}
+
+func TestFetchSpotifyMetaEmbedErrors(t *testing.T) {
+	tests := []struct {
+		name        string
+		status      int
+		body        string
+		wantNoTrack bool
+	}{
+		{name: "embed not found is permanent", status: http.StatusNotFound, body: `{}`, wantNoTrack: true},
+		{name: "embed server error is transient", status: http.StatusInternalServerError, body: `{}`, wantNoTrack: false},
+		{name: "embed missing next data is transient", status: http.StatusOK, body: `<html></html>`, wantNoTrack: false},
+		{name: "embed malformed json is transient", status: http.StatusOK, body: `<script id="__NEXT_DATA__">{bad</script>`, wantNoTrack: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client := spotifyTestHTTPClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/oembed" {
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"title":"Song"}`))
+					return
+				}
+				w.WriteHeader(tt.status)
+				_, _ = w.Write([]byte(tt.body))
+			}))
+			_, err := fetchSpotifyMeta(context.Background(), client, testTrackID)
+			if err == nil {
+				t.Fatal("expected error")
+			}
+			if got := errors.Is(err, errNoTrack); got != tt.wantNoTrack {
+				t.Fatalf("errors.Is(errNoTrack) = %v, want %v (err=%v)", got, tt.wantNoTrack, err)
+			}
+		})
+	}
+}
+
 func TestFetchSpotifyMetaErrors(t *testing.T) {
 	tests := []struct {
 		name        string

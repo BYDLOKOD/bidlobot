@@ -3,10 +3,10 @@
 ## Spotify track links (2026-12-29)
 
 - Reworked [Spotify links](50_telegram.md#spotify-track-links) into a real
-  repost pipeline: public oEmbed metadata (title/artist) + `yt-dlp`/`ffmpeg`
-  audio download (mp3) + attributed `sendAudio` + original deletion after a
-  confirmed send, with `spSlot` (1), deferred `/flush` retries and the same
-  decline/permanent rules as TikTok/Instagram.
+  repost pipeline: public oEmbed title + embed-page artist list +
+  `yt-dlp`/`ffmpeg` audio download (mp3) + attributed `sendAudio` + original
+  deletion after a confirmed send, with `spSlot` (1), deferred `/flush`
+  retries and the same decline/permanent rules as TikTok/Instagram.
 - Removed the temporary group audio library (`SpotifyRepo`, `spotify_tracks`
   bucket, admin caption indexing and `copyMessage` path).
 - Spotify streams are DRM-protected: no Spotify credentials or raw Spotify

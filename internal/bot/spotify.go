@@ -197,6 +197,91 @@ func fetchSpotifyMeta(ctx context.Context, client *http.Client, id string) (spot
 	if title == "" {
 		return spotifyMeta{}, fmt.Errorf("%w: empty oembed title", errNoTrack)
 	}
+	if artist == "" {
+		// oEmbed currently omits author_name; the public embed page carries
+		// the artists. Without them the search query is just the title and
+		// can match an unrelated video.
+		embed, err := fetchSpotifyEmbed(ctx, client, id)
+		if err != nil {
+			return spotifyMeta{}, err
+		}
+		artist = embed.Artist
+	}
+	return spotifyMeta{Title: title, Artist: artist}, nil
+}
+
+var spotifyNextDataRe = regexp.MustCompile(`(?s)<script[^>]*id="__NEXT_DATA__"[^>]*>(.*?)</script>`)
+
+// fetchSpotifyEmbed reads the public embed page's __NEXT_DATA__ payload to
+// recover the artist list that oEmbed no longer returns. The page is only
+// requested from the canonical open.spotify.com host built from the
+// validated track ID.
+func fetchSpotifyEmbed(ctx context.Context, client *http.Client, id string) (spotifyMeta, error) {
+	if client == nil || spotifyTrackID("https://open.spotify.com/track/"+id) != id {
+		return spotifyMeta{}, fmt.Errorf("%w: invalid track id", errNoTrack)
+	}
+	embedURL := "https://open.spotify.com/embed/track/" + id
+	reqCtx, cancel := context.WithTimeout(ctx, spotifyMetaTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, embedURL, nil)
+	if err != nil {
+		return spotifyMeta{}, fmt.Errorf("spotify embed request: %w", err)
+	}
+	req.Header.Set("Accept", "text/html")
+	resp, err := client.Do(req)
+	if err != nil {
+		return spotifyMeta{}, fmt.Errorf("spotify embed: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		if resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != http.StatusTooManyRequests {
+			return spotifyMeta{}, fmt.Errorf("%w: embed status %d", errNoTrack, resp.StatusCode)
+		}
+		return spotifyMeta{}, fmt.Errorf("spotify embed status %d", resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return spotifyMeta{}, fmt.Errorf("spotify embed body: %w", err)
+	}
+	match := spotifyNextDataRe.FindSubmatch(body)
+	if match == nil {
+		return spotifyMeta{}, errors.New("spotify embed: metadata not found")
+	}
+	var next struct {
+		Props struct {
+			PageProps struct {
+				State struct {
+					Data struct {
+						Entity struct {
+							Name    string `json:"name"`
+							Title   string `json:"title"`
+							Artists []struct {
+								Name string `json:"name"`
+							} `json:"artists"`
+						} `json:"entity"`
+					} `json:"data"`
+				} `json:"state"`
+			} `json:"pageProps"`
+		} `json:"props"`
+	}
+	if err := json.Unmarshal(match[1], &next); err != nil {
+		return spotifyMeta{}, fmt.Errorf("spotify embed decode: %w", err)
+	}
+	entity := next.Props.PageProps.State.Data.Entity
+	title := spotifyCleanText(entity.Title, spotifyMetaRunes)
+	if title == "" {
+		title = spotifyCleanText(entity.Name, spotifyMetaRunes)
+	}
+	names := make([]string, 0, len(entity.Artists))
+	for _, a := range entity.Artists {
+		if name := spotifyCleanText(a.Name, spotifyMetaRunes); name != "" {
+			names = append(names, name)
+		}
+	}
+	artist := spotifyCleanText(strings.Join(names, ", "), spotifyMetaRunes)
+	if title == "" && artist == "" {
+		return spotifyMeta{}, fmt.Errorf("%w: empty embed metadata", errNoTrack)
+	}
 	return spotifyMeta{Title: title, Artist: artist}, nil
 }
 

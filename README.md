@@ -54,9 +54,10 @@ flowchart LR
 - **Forum topics:** reposts, declines, `/summarize`, `/flush`, and cooldown notices preserve `MessageThreadID`.
 
 Posting an `https://open.spotify.com/track/…` link in a supergroup makes the
-bot read the track's public Spotify metadata (title and artist), download the
-best matching audio as mp3 through `yt-dlp` + `ffmpeg`, and post it as an
-attributed Telegram audio message in the same topic. The original link is
+bot read the track's public Spotify metadata (oEmbed title plus the embed
+page's artist list), download the best matching audio as mp3 through `yt-dlp`
++ `ffmpeg`, and post it as an attributed Telegram audio message in the same
+topic. The original link is
 deleted only after a confirmed send. Permanent failures (missing track, no
 search match, over 50 MiB, 4xx refusal) get one decline note; transient
 failures are queued for `/flush`. Spotify streams are DRM-protected, so no

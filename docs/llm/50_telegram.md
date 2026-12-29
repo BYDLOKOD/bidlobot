@@ -55,12 +55,15 @@ unicast dials, `open.spotify.com` allowlist). Audio messages, voice messages,
 attached documents/videos, paid posts, bots and anonymous/channel senders are
 ignored. Earlier content handlers have priority on mixed messages.
 
-The public oEmbed response supplies the track title and artist. The bot then
-asks `yt-dlp` to search YouTube for `ytsearch1:<artist> - <title>` and extract
-the best audio to mp3 (`-f ba/b -x --audio-format mp3 --audio-quality 0`) via
-the shared 3-attempt ladder (45s per attempt, independent deadlines). Spotify
-streams are DRM-protected, so no Spotify credentials or raw Spotify audio are
-used; `ffmpeg` in the image transcodes the result.
+The public oEmbed response supplies the track title. Spotify currently omits
+`author_name` there, so when the artist is missing the bot reads the public
+embed page's `__NEXT_DATA__` entity (`artists`) from the same allowlisted host
+(a title-only query could match an unrelated video). It then asks `yt-dlp` to
+search YouTube for `ytsearch1:<artist> - <title>` and extract the best audio to
+mp3 (`-f ba/b -x --audio-format mp3 --audio-quality 0`) via the shared
+3-attempt ladder (45s per attempt, independent deadlines). Spotify streams are
+DRM-protected, so no Spotify credentials or raw Spotify audio are used;
+`ffmpeg` in the image transcodes the result.
 
 The audio is uploaded with `sendAudio` to the same chat/topic, with the same
 `👤 Name писал(а):` attribution caption as other reposts and `Title`/`Performer`

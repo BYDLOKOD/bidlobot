@@ -8,8 +8,10 @@ written: 2026-12-29
 
 The [Telegram handler](../50_telegram.md#spotify-track-links) now uses the
 same repost pipeline as TikTok and Instagram. The validated track ID is
-turned into a canonical `open.spotify.com/oembed` request over the
-SSRF-safe client to read title and artist. The audio is downloaded as mp3
+turned into canonical `open.spotify.com/oembed` and, when oEmbed omits the
+artist, `open.spotify.com/embed/track/<id>` requests over the SSRF-safe
+client; the embed page's `__NEXT_DATA__` entity supplies the artist list so
+the search query is not just the title. The audio is downloaded as mp3
 through the shared `yt-dlp` retry ladder (`ytsearch1:<artist> - <title>`,
 `-x --audio-format mp3`) and uploaded with `sendAudio` plus sender
 attribution. The original link is deleted only after a confirmed send.
