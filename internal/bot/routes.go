@@ -114,7 +114,8 @@ func registerRoutes(
 	// X post render and media downloads run asynchronously behind one slot.
 	sgGroup.Use(xpostReposter(a))
 
-	// Spotify replies keep the link, so destructive reposters go first.
+	// Spotify track links: oEmbed metadata + yt-dlp audio download, repost
+	// attributed. Same claim guard and repost-then-delete contract.
 	sgGroup.Use(spotifyReposter(a))
 
 	// Game routes (dice, battle, quiz, 8ball, roast/praise, etc.) are

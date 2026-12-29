@@ -13,7 +13,8 @@ touches:
   - internal/domain/birthday/
   - internal/bot/routes.go
   - internal/bot/spotify.go
-  - internal/storage/spotify_repo.go
+  - internal/bot/repost_common.go
+  - internal/bot/deferred.go
   - internal/bot/inline.go
   - internal/bot/inactivity.go
   - internal/bot/professions.go
@@ -43,22 +44,37 @@ Groups auto-migrate to supergroup at ~200 members, public username, or persisten
 
 ## Spotify track links
 
-The same supergroup sender check as TikTok and Instagram applies. A member can
-post an `open.spotify.com/track/<id>` URL in text, a photo caption or a
-Telegram text link. The bot accepts 22 case-sensitive alphanumeric characters,
-an optional `intl-xx/` prefix and share parameters. It never follows the URL.
-Earlier content handlers have priority on mixed messages.
+The same supergroup sender check, content claim and repost-then-delete
+contract as TikTok and Instagram applies. A member can post an
+`open.spotify.com/track/<id>` URL in text, a photo caption or a Telegram text
+link. The bot accepts 22 case-sensitive alphanumeric characters, an optional
+`intl-xx/` prefix and share parameters. It never follows the URL supplied by
+the member; it builds a canonical `https://open.spotify.com/oembed?url=...`
+request from the validated ID over the SSRF-safe client (HTTPS only, public
+unicast dials, `open.spotify.com` allowlist). Audio messages, voice messages,
+attached documents/videos, paid posts, bots and anonymous/channel senders are
+ignored. Earlier content handlers have priority on mixed messages.
 
-An admin adds or replaces a recording by posting one Telegram audio message
-with just the track URL in its caption. Forwarded, protected and album uploads
-are excluded. The bot stores the source message ID in that group's library.
-On a hit, `copyMessage` replies to the request in its topic with the current
-source media and a canonical link. Editing the source media changes what is
-copied. The bot leaves the request in place.
+The public oEmbed response supplies the track title and artist. The bot then
+asks `yt-dlp` to search YouTube for `ytsearch1:<artist> - <title>` and extract
+the best audio to mp3 (`-f ba/b -x --audio-format mp3 --audio-quality 0`) via
+the shared 3-attempt ladder (45s per attempt, independent deadlines). Spotify
+streams are DRM-protected, so no Spotify credentials or raw Spotify audio are
+used; `ffmpeg` in the image transcodes the result.
 
-An unknown track gets a setup hint at most once per group every five minutes.
-If Telegram reports a deleted source, the bot removes only the matching entry
-and treats the request as a miss. Other failures preserve the binding.
+The audio is uploaded with `sendAudio` to the same chat/topic, with the same
+`👤 Name писал(а):` attribution caption as other reposts and `Title`/`Performer`
+from the metadata (capped at 64 characters). The original message is deleted
+only after a confirmed send (`MessageID > 0`) and reactions on the bot's
+audio are credited to the original sender. A single concurrency slot
+(`spSlot` = 1) bounds `yt-dlp`/`ffmpeg` work; overflow links and transient
+failures (oEmbed network/429/5xx, yt-dlp network/429/5xx, Telegram
+transport/429/5xx) are stored in the per-user deferred queue
+(`DeferredSpotify`) and replayed by `/flush` (48h TTL) with the same
+sender/caption/topic payload. Permanent failures (oEmbed 4xx or empty title,
+yt-dlp "No results"/unavailable markers, files over 50 MiB, Telegram 4xx
+upload refusal) get one catalogue decline note and are never queued. A failed
+repost leaves the original untouched.
 
 ## Birthdate
 

@@ -43,7 +43,7 @@ internal/
     tiktok_comment.go     TikTok comment quote pipeline
     instagram_repost.go   Instagram reel/post repost (yt-dlp only, igSlot)
     xpost.go              X/Twitter FixTweet API single-message repost (xpostSlot)
-    spotify.go            Spotify track links and same-chat audio replies
+    spotify.go            Spotify track repost (oEmbed metadata + yt-dlp mp3, spSlot)
     referral.go           referral catalog UX
     reputation.go         praise/roast/rep economy
     rep_reaction.go       👍/👎/🤡 reaction-to-rep batcher
@@ -147,8 +147,8 @@ Side-effect axes:
   captcha mute/kick/welcome, birthday greetings, onboarding. This
   keeps high-volume public paths inside Telegram's 20 msg/min/chat
   budget under load.
-- Heavy media work (TikTok download/upload, xpost render/videos,
-  captcha welcome animation) runs **fire-and-forget** through
+- Heavy media work (TikTok/Instagram/Spotify download/upload, xpost
+  render/videos, captcha welcome animation) runs **fire-and-forget** through
   `shared.Go(log, name, fn)`, which spawns the goroutine behind a
   `recover` so a panic there cannot kill the process; the body builds its
   own `context.Background()` because the update loop is sequential and a
@@ -186,19 +186,21 @@ Side-effect axes:
 | `deferred_jobs` | `dj:<zero-padded UnixNano>` | JSON `DeferredJob` (FIFO) |
 | `birthday_greeted` | `bg:<absChatID>:<YYYY-MM-DD>:<userID>` | 8-byte BE UTC timestamp; 48h TTL |
 | `tiktok_videos` | `tv:<absChatID>:<videoID>` | message id of the bot TikTok repost |
-| `spotify_tracks` | `c:<absChatID>` sub-bucket, keyed by track ID | Telegram audio message ID in decimal |
 | `inactivity_settings` | `c:<absChatID>` | inactivity threshold in elapsed hours |
 | `professions` | `c:<absChatID>` | JSON entries with a profession name and stable Telegram user IDs |
 | `profession_stacks` | `mc:<absChatID>:<userID>` | JSON list of canonical technology names |
 
 `dm_sessions`, `warnings`, `warns_by_target`, `pending_actions`, and
 `gracekick` were removed with the retired moderation/cleanup surfaces.
-Active buckets are created idempotently in `storage.NewBoltStore`.
-`MigrateChatID` snapshots cursors before mutating and additively
-migrates all chat-scoped buckets (stats, members, chats, monthstats,
-dailystats, birthday markers, referrals, reputation, captcha + index,
-deferred_jobs, game leaderboards/rounds, inactivity, professions,
-profession_stacks, and clears stale tiktok_videos and spotify_tracks).
+The short-lived Spotify group-audio library bucket (`spotify_tracks`) is
+also no longer created or read; existing databases keep it untouched on
+disk until the bot's old data is discarded. Active buckets are created
+idempotently in `storage.NewBoltStore`. `MigrateChatID` snapshots cursors
+before mutating and additively migrates all chat-scoped buckets (stats,
+members, chats, monthstats, dailystats, birthday markers, referrals,
+reputation, captcha + index, deferred_jobs, game leaderboards/rounds,
+inactivity, professions, profession_stacks, and clears stale
+tiktok_videos).
 
 ## Key invariants
 
@@ -211,8 +213,8 @@ profession_stacks, and clears stale tiktok_videos and spotify_tracks).
    `helpSupergroup`/`setCommands` group scope, or route destructive
    actions through inline (inline posts publicly).
 4. **Content middlewares are repost-then-delete (YT, TikTok, Instagram,
-   xpost)**, never delete-first. A failed repost (or unconfirmed
-   `MessageID <= 0`) leaves the original intact. Spotify always keeps the original.
+   xpost, Spotify)**, never delete-first. A failed repost (or unconfirmed
+   `MessageID <= 0`) leaves the original intact.
 5. **No third-party pings.** No user-triggered command emits
    `@handle` / `tg://user?id=` / `text_mention` for a third party;
    attribution headers render inert display names, and quoted message
@@ -232,7 +234,8 @@ profession_stacks, and clears stale tiktok_videos and spotify_tracks).
 9. **Heavy sends never block the loop.** Fire-and-forget
    `context.Background()` goroutines for media uploads/downloads, always
    launched through `shared.Go` behind bounded concurrency slots
-   (`ttSlot`=2, `igSlot`=1, `xpostSlot`=1) and SSRF-hardened HTTP clients.
+   (`ttSlot`=2, `igSlot`=1, `spSlot`=1, `xpostSlot`=1) and SSRF-hardened
+   HTTP clients.
 10. **Privacy + admin guard inputs.** Without `setprivacy: disabled`
     the sanitizer/reposters/summarize recorder never see message
     content; startup logs report `can_read_all`.
@@ -278,6 +281,10 @@ captcha), `message_reaction` (membership + battle + reputation report),
 | Instagram login-walled or rate-limited answer | `instagram_repost.go` | retryable: the full ladder, then the deferred queue (`/flush` retries with the same proxy/cookies) |
 | Instagram 4xx send rejection (too large, forbidden) | `instagram_repost.go` | public decline note; original kept; never queued |
 | Instagram transient send failure (transport, 429, 5xx) | `instagram_repost.go` | enqueue to the deferred queue; `/flush` replays it |
+| Spotify metadata/audio unavailable | `spotify.go` | oEmbed 4xx/empty title or yt-dlp "No results"/unavailable markers -> catalogue decline, never queued |
+| Spotify metadata/download transient failure | `spotify.go` | oEmbed network/429/5xx or yt-dlp transport failure -> deferred queue (`spotify`), `/flush` retries metadata+download+upload |
+| Spotify audio over 50 MiB or 4xx send refusal | `spotify.go` | catalogue decline, original kept, never queued |
+| Spotify transient send failure (transport, 429, 5xx) | `spotify.go` | deferred queue; `/flush` replays the whole download->upload->delete cycle |
 | xpost any failure | `xpost.go` | decline note; original kept (never deleted) |
 | YT sanitizer copy fail (any part) | `youtube_sanitizer.go` | original left intact; partial long-caption posts rolled back |
 | summarize provider fail | `summarize.go` | enqueue to deferred queue; placeholder stays |
@@ -298,27 +305,28 @@ captcha), `message_reaction` (membership + battle + reputation report),
 ## Deferred queue
 
 `internal/bot/deferred.go` + `storage/deferred_repo.go`. Per-user
-retry queue for failed **TikTok and Instagram exports** and
+retry queue for failed **TikTok, Instagram and Spotify exports** and
 **summarize** calls (commits 81f45c9, 47cdd99; Instagram added
-2026-09-25). Public `/flush` (30s cooldown) processes
-the caller's own jobs sequentially in a background goroutine: tiktok
--> `tryTikTokExport` (full download->validate->upload->delete cycle for
-videos and photo slideshows; a transient error keeps the job, while a
-permanent outcome - over-limit slideshow, over-cap slide/soundtrack,
-4xx upload - is reported once and dropped), instagram ->
-`tryInstagramExport` (same cycle through the shared tail; a post that
+2026-09-25, Spotify added 2026-12-29). Public `/flush` (30s cooldown)
+processes the caller's own jobs sequentially in a background goroutine:
+tiktok -> `tryTikTokExport` (full download->validate->upload->delete
+cycle for videos and photo slideshows; a transient error keeps the job,
+while a permanent outcome - over-limit slideshow, over-cap
+slide/soundtrack, 4xx upload - is reported once and dropped), instagram
+-> `tryInstagramExport` (same cycle through the shared tail; a post that
 carries no video, or an upload Telegram refuses with a 4xx, is
-reported once and dropped - both reposters drop such a job instead of
-re-downloading it on every `/flush`), summarize -> `retrySummarize`
-(re-runs
+reported once and dropped), spotify -> `trySpotifyExport` (oEmbed
+metadata -> yt-dlp audio -> `sendAudio` -> delete; a missing track, no
+search result, oversized file or 4xx refusal is reported once and
+dropped), summarize -> `retrySummarize` (re-runs
 `Summarize`, edits the placeholder with 25s timeout). Success ->
 `Delete(key)`. Storage: `deferred_jobs`, key `dj:<zero-padded
 UnixNano>` (lexicographic FIFO), JSON `DeferredJob{user_id, type,
 chat_id, message_id, message_thread_id, payload, created_at}`, TTL
 48h, GC every 10 min. `message_thread_id` is optional
-(`json:"message_thread_id,omitempty"`): a retried TikTok/photo repost
-returns to its original topic, while older rows without the field stay
-readable and land in the general topic.
+(`json:"message_thread_id,omitempty"`): a retried TikTok/photo/Instagram/
+Spotify repost returns to its original topic, while older rows without
+the field stay readable and land in the general topic.
 Always wired; nil queue (tests) -> failures fall back to decline
 replies.
 

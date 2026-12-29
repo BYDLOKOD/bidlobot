@@ -91,6 +91,7 @@ type youtubeMediaSender interface {
 	DeleteMessage(ctx context.Context, params *telego.DeleteMessageParams) error
 	SendPhoto(ctx context.Context, params *telego.SendPhotoParams) (*telego.Message, error)
 	SendVideo(ctx context.Context, params *telego.SendVideoParams) (*telego.Message, error)
+	SendAudio(ctx context.Context, params *telego.SendAudioParams) (*telego.Message, error)
 	SendAnimation(ctx context.Context, params *telego.SendAnimationParams) (*telego.Message, error)
 	SendDocument(ctx context.Context, params *telego.SendDocumentParams) (*telego.Message, error)
 	SendMediaGroup(ctx context.Context, params *telego.SendMediaGroupParams) ([]telego.Message, error)
@@ -229,6 +230,9 @@ func (textOnlySender) SendPhoto(context.Context, *telego.SendPhotoParams) (*tele
 	return nil, errNoMediaSend
 }
 func (textOnlySender) SendVideo(context.Context, *telego.SendVideoParams) (*telego.Message, error) {
+	return nil, errNoMediaSend
+}
+func (textOnlySender) SendAudio(context.Context, *telego.SendAudioParams) (*telego.Message, error) {
 	return nil, errNoMediaSend
 }
 func (textOnlySender) SendAnimation(context.Context, *telego.SendAnimationParams) (*telego.Message, error) {

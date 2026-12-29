@@ -4,7 +4,7 @@ package bot
 //
 // /flush is a supergroup command: any user can flush their own queue.
 // The flush worker iterates the caller's deferred jobs and dispatches by
-// type (tiktok, instagram, summarize). Successful and permanently failed
+// type (tiktok, instagram, spotify, summarize). Successful and permanently failed
 // jobs are removed from the queue; transient failures stay for the next
 // flush. Entries older than 48h are swept by a periodic GC loop.
 
@@ -122,6 +122,20 @@ func (a *App) flushDeferredJobs(userID int64, reportChatID int64, threadID int, 
 					err = tryInstagramExport(ctx, snd, a.log, a.repReactor, a.igOptions,
 						job.ChatID, job.MessageID, p.MessageThreadID, job.UserID, p.URL, p.Username, p.FirstName, p.Caption)
 					<-igSlot
+				case <-ctx.Done():
+					err = ctx.Err()
+				}
+			}
+		case storage.DeferredSpotify:
+			var p storage.RepostPayload
+			if jErr := json.Unmarshal(job.Payload, &p); jErr != nil {
+				err = fmt.Errorf("%w: decode payload: %w", errDeferredPermanent, jErr)
+			} else {
+				select {
+				case spSlot <- struct{}{}:
+					err = trySpotifyExport(ctx, snd, a.log, a.repReactor,
+						job.ChatID, job.MessageID, p.MessageThreadID, job.UserID, p.URL, p.Username, p.FirstName, p.Caption)
+					<-spSlot
 				case <-ctx.Done():
 					err = ctx.Err()
 				}

@@ -1,26 +1,82 @@
 package bot
 
+// Spotify track repost. The shared pipeline lives in repost_common.go;
+// this file holds what is Spotify-specific: link detection, metadata lookup
+// (canonical track ID -> public Spotify oEmbed), the yt-dlp audio download
+// (YouTube search by artist/title, mp3 extraction), the audio upload tail
+// and the two entry points (live message, /flush retry).
+//
+// Spotify streams are DRM-protected, so no raw audio is fetched from
+// Spotify itself: only the public track metadata (title + artist) is read
+// from open.spotify.com's oEmbed endpoint over the SSRF-safe HTTP client.
+// The audio comes from the same yt-dlp + ffmpeg ladder the TikTok and
+// Instagram reposters use. Egress is direct and anonymous; no Spotify
+// credentials are stored or accepted.
+//
+// Failures follow the repost contract: a permanent failure (missing
+// track, no search result, oversized file, 4xx upload refusal) gets one
+// public decline note and is never queued; a transient failure (network,
+// 429/5xx, timeout) is persisted in the per-user deferred queue for
+// /flush. The original message is deleted only after a confirmed audio
+// send.
+
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"os"
 	"regexp"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/mymmrac/telego"
-	"github.com/mymmrac/telego/telegoapi"
 	th "github.com/mymmrac/telego/telegohandler"
 
+	"github.com/veschin/bidlobot/internal/shared"
 	"github.com/veschin/bidlobot/internal/storage"
 )
 
-type spotifyLibrary interface {
-	SaveTrack(chatID int64, trackID string, messageID int) error
-	FindTrack(chatID int64, trackID string) (int, error)
-	ForgetTrack(chatID int64, trackID string, messageID int) error
+const (
+	// maxAudioSize matches Telegram's 50 MiB bot upload limit for audio.
+	maxAudioSize = 50 * 1024 * 1024
+	// spotifyMetaTimeout bounds one oEmbed metadata request.
+	spotifyMetaTimeout = 15 * time.Second
+	// spotifyMetaRunes caps metadata before it becomes a yt-dlp query or
+	// Telegram audio title/performer. Telegram itself caps title/performer
+	// at 64 characters; the search query gets the cleaned full strings.
+	spotifyMetaRunes = 120
+)
+
+var (
+	errNoTrack       = errors.New("spotify: track not found or unavailable")
+	errAudioTooLarge = errors.New("spotify: audio exceeds Telegram's upload limit")
+)
+
+type spotifyMeta struct {
+	Title  string
+	Artist string
 }
 
-// Only the ID is used. Never follow a URL supplied by a chat member.
+func (m spotifyMeta) query() string {
+	switch {
+	case m.Artist == "":
+		return m.Title
+	case m.Title == "":
+		return m.Artist
+	default:
+		return m.Artist + " - " + m.Title
+	}
+}
+
+// Only the ID is used. Never follow a URL supplied by a chat member: the
+// metadata request and yt-dlp target are built from the validated ID.
 var spotifyURL = regexp.MustCompile(`^(?i:(?:https?://)?open\.spotify\.com)/(?:intl-[a-zA-Z]{2}/)?track/([A-Za-z0-9]{22})/?(?:[?#][^\s]*)?$`)
 
 func spotifyTrackID(raw string) string {
@@ -31,9 +87,9 @@ func spotifyTrackID(raw string) string {
 }
 
 func spotifyTrack(msg *telego.Message) string {
-	if msg.Audio != nil {
-		// Adding a track requires a single visible URL as the entire caption.
-		return spotifyTrackID(strings.TrimSpace(msg.Caption))
+	if msg == nil || msg.Audio != nil || msg.Voice != nil {
+		// Uploaded audio is shared media, not a request to re-download it.
+		return ""
 	}
 	for _, entities := range [][]telego.MessageEntity{msg.Entities, msg.CaptionEntities} {
 		for _, e := range entities {
@@ -58,75 +114,379 @@ func spotifyTrack(msg *telego.Message) string {
 	return ""
 }
 
+// spotifyDecision is the pure gate mirroring the TikTok/Instagram one.
+func spotifyDecision(msg *telego.Message) (bool, string) {
+	if msg == nil || !repostableSender(msg) || hasAttachedMedia(msg) ||
+		msg.Audio != nil || msg.Voice != nil || msg.GetMessageID() <= 0 ||
+		msg.PaidMedia != nil || msg.IsPaidPost {
+		return false, ""
+	}
+	if id := spotifyTrack(msg); id != "" {
+		return true, id
+	}
+	return false, ""
+}
+
+// --- Metadata lookup ------------------------------------------------------
+
+// spotifyHTTPClient is the SSRF-safe metadata client: HTTPS only, public
+// unicast dials only, exact open.spotify.com allowlist on every hop.
+var spotifyHTTPClient = newSafeHTTPClient(spotifyMetaTimeout, func(host string) bool {
+	return host == "open.spotify.com"
+})
+
+// spotifyLookup is a variable so tests can substitute a stub.
+var spotifyLookup = func(ctx context.Context, id string) (spotifyMeta, error) {
+	return fetchSpotifyMeta(ctx, spotifyHTTPClient, id)
+}
+
+func spotifyCleanText(raw string, maxRunes int) string {
+	fields := strings.FieldsFunc(raw, func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsControl(r)
+	})
+	return truncateRunes(strings.Join(fields, " "), maxRunes)
+}
+
+func truncateRunes(s string, max int) string {
+	if max <= 0 {
+		return ""
+	}
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max])
+}
+
+// fetchSpotifyMeta reads the public oEmbed metadata for a validated track
+// ID. The request URL is always built from the canonical open.spotify.com
+// track URL, never from member-supplied input.
+func fetchSpotifyMeta(ctx context.Context, client *http.Client, id string) (spotifyMeta, error) {
+	if client == nil || spotifyTrackID("https://open.spotify.com/track/"+id) != id {
+		return spotifyMeta{}, fmt.Errorf("%w: invalid track id", errNoTrack)
+	}
+	trackURL := "https://open.spotify.com/track/" + id
+	oembedURL := "https://open.spotify.com/oembed?url=" + url.QueryEscape(trackURL)
+	reqCtx, cancel := context.WithTimeout(ctx, spotifyMetaTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, oembedURL, nil)
+	if err != nil {
+		return spotifyMeta{}, fmt.Errorf("spotify oembed request: %w", err)
+	}
+	req.Header.Set("Accept", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return spotifyMeta{}, fmt.Errorf("spotify oembed: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		if resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != http.StatusTooManyRequests {
+			return spotifyMeta{}, fmt.Errorf("%w: oembed status %d", errNoTrack, resp.StatusCode)
+		}
+		return spotifyMeta{}, fmt.Errorf("spotify oembed status %d", resp.StatusCode)
+	}
+	var payload struct {
+		Title      string `json:"title"`
+		AuthorName string `json:"author_name"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&payload); err != nil {
+		return spotifyMeta{}, fmt.Errorf("spotify oembed decode: %w", err)
+	}
+	title := spotifyCleanText(payload.Title, spotifyMetaRunes)
+	artist := spotifyCleanText(payload.AuthorName, spotifyMetaRunes)
+	if title == "" {
+		return spotifyMeta{}, fmt.Errorf("%w: empty oembed title", errNoTrack)
+	}
+	return spotifyMeta{Title: title, Artist: artist}, nil
+}
+
+// --- Audio download -------------------------------------------------------
+
+// spotifyDownload is the download path; a variable so tests can substitute
+// a stub (same seam as igDownload for Instagram).
+var spotifyDownload = downloadSpotifyAudio
+
+var spotifyPermanentMarkers = []string{
+	"No results",
+	"Video unavailable",
+	"This video is not available",
+	"Private video",
+}
+
+func spotifyPermanentMarker(output []byte) string {
+	for _, marker := range spotifyPermanentMarkers {
+		if bytes.Contains(output, []byte(marker)) {
+			return marker
+		}
+	}
+	return ""
+}
+
+// downloadSpotifyAudio searches YouTube for the cleaned artist/title and
+// extracts the best audio track to mp3 through the shared yt-dlp retry
+// ladder. literalTarget keeps the ytsearch1: pseudo-URL intact instead of
+// letting ytDlpRetry prepend https://.
+func downloadSpotifyAudio(ctx context.Context, meta spotifyMeta, workDir string) (string, error) {
+	query := meta.query()
+	if query == "" {
+		return "", fmt.Errorf("%w: empty search query", errNoTrack)
+	}
+	return ytDlpRetry(ctx, "ytsearch1:"+query, workDir, ytDlpRun{
+		literalTarget: true,
+		args:          []string{"-f", "ba/b", "-x", "--audio-format", "mp3", "--audio-quality", "0"},
+		classify: func(output []byte) error {
+			if marker := spotifyPermanentMarker(output); marker != "" {
+				return fmt.Errorf("%w: %s", errNoTrack, marker)
+			}
+			return nil
+		},
+	})
+}
+
+// --- Middleware -----------------------------------------------------------
+
+// spSlot bounds concurrent Spotify downloads in the 256 MiB container; a
+// burst of links beyond the slot is queued for /flush instead of spawning
+// unbounded yt-dlp/ffmpeg processes.
+var spSlot = make(chan struct{}, 1)
+
 func spotifyReposter(a *App) th.Handler {
-	return func(ctx *th.Context, update telego.Update) error {
+	return func(thctx *th.Context, update telego.Update) error {
 		msg := update.Message
-		if a.spotify != nil && repostableSender(msg) && !hasAttachedMedia(msg) &&
-			msg.GetMessageID() > 0 && msg.PaidMedia == nil && !msg.IsPaidPost {
-			if id := spotifyTrack(msg); id != "" && claimContent(ctx) {
-				a.handleSpotify(ctx.Context(), msg, id)
+		if act, id := spotifyDecision(msg); act {
+			if !claimContent(thctx) {
+				return thctx.Next(update)
+			}
+			trackURL := "https://open.spotify.com/track/" + id
+			snd := a.sanitizerSender()
+			select {
+			case spSlot <- struct{}{}:
+				shared.Go(a.log, "spotify", func() {
+					defer func() { <-spSlot }()
+					processSpotify(context.Background(), snd, a.log, a.deferredQ, a.repReactor, msg, trackURL, "")
+				})
+			default:
+				shared.Go(a.log, "spotify-defer", func() {
+					enqueueRepostOrFail(context.Background(), snd, a.log, a.deferredQ, msg,
+						storage.DeferredSpotify, trackURL)
+				})
 			}
 		}
-		return ctx.Next(update)
+		return thctx.Next(update)
 	}
 }
 
-func (a *App) handleSpotify(ctx context.Context, msg *telego.Message, id string) {
-	chat := msg.Chat.ID
-	if msg.Audio != nil {
-		if msg.HasProtectedContent || msg.ForwardOrigin != nil || msg.MediaGroupID != "" || a.adminCache == nil {
-			return
+// --- Audio upload tail ----------------------------------------------------
+
+// repostAudioTail uploads a downloaded track attributed to the sender and,
+// on a confirmed send, deletes the original. Outcomes and ownership
+// bookkeeping match repostVideoTail: permanent = 4xx refusal or oversized
+// file (decline, no retry), transient = replayable (queue for /flush).
+func repostAudioTail(
+	ctx context.Context,
+	snd youtubeMediaSender,
+	log *slog.Logger,
+	owners ownerRecorder,
+	owner *telego.User,
+	chatID int64,
+	msgID, threadID int,
+	audioPath, caption, title, performer, tag string,
+) (*telego.Message, repostOutcome, error) {
+	fi, err := os.Stat(audioPath)
+	if err != nil {
+		log.Error(tag+": stat audio", "chat_id", chatID, "path", audioPath, "error", err)
+		return nil, repostPermanent, err
+	}
+	if fi.Size() <= 0 {
+		log.Info(tag+": empty audio file", "chat_id", chatID, "path", audioPath)
+		return nil, repostPermanent, errors.New("spotify: empty audio file")
+	}
+	if fi.Size() > maxAudioSize {
+		log.Info(tag+": audio too large", "chat_id", chatID, "size", fi.Size())
+		return nil, repostPermanent, fmt.Errorf("%w (%d bytes)", errAudioTooLarge, fi.Size())
+	}
+
+	file, err := os.Open(audioPath)
+	if err != nil {
+		log.Error(tag+": opening audio for upload", "chat_id", chatID, "error", err)
+		return nil, repostPermanent, err
+	}
+	defer file.Close()
+
+	sent, sendErr := snd.SendAudio(ctx, &telego.SendAudioParams{
+		ChatID:          telego.ChatID{ID: chatID},
+		MessageThreadID: threadID,
+		Audio:           telego.InputFile{File: file},
+		Caption:         caption,
+		ParseMode:       telego.ModeHTML,
+		Title:           truncateUTF16(title, 64),
+		Performer:       truncateUTF16(performer, 64),
+	})
+	if sendErr != nil {
+		if isAPIPermanent(sendErr) {
+			log.Warn(tag+": audio rejected by the API; leaving original intact",
+				"chat_id", chatID, "error", sendErr)
+			return nil, repostPermanent, sendErr
 		}
-		admin, err := a.adminCache.IsAdmin(storage.AbsChatID(chat), msg.From.ID)
-		if err != nil || !admin {
-			return
-		}
-		if err := a.spotify.SaveTrack(chat, id, msg.GetMessageID()); err != nil {
-			a.log.Warn("spotify: cannot index audio", "chat", chat, "error", err)
-		}
+		log.Warn(tag+": audio send failed transiently, queuing",
+			"chat_id", chatID, "error", sendErr)
+		return nil, repostTransient, sendErr
+	}
+	if sent == nil || sent.MessageID <= 0 {
+		log.Warn(tag+": audio send returned no confirmed message ID; leaving original intact",
+			"chat_id", chatID)
+		return nil, repostTransient, errors.New("audio send returned no confirmed message ID")
+	}
+
+	if owners != nil && owner != nil {
+		owners.RecordOwner(ownerRecord{
+			ChatID:   chatID,
+			MsgID:    sent.GetMessageID(),
+			ThreadID: sent.MessageThreadID,
+			Owner:    owner,
+			Text:     repMessageText(sent),
+		})
+	}
+
+	if delErr := snd.DeleteMessage(ctx, &telego.DeleteMessageParams{
+		ChatID:    telego.ChatID{ID: chatID},
+		MessageID: msgID,
+	}); delErr != nil {
+		log.Info(tag+": reposted but delete failed; original kept",
+			"chat_id", chatID, "message_id", msgID, "error", delErr)
+	}
+
+	log.Info(tag+": reposted audio", "chat_id", chatID, "message_id", msgID)
+	return sent, repostSent, nil
+}
+
+// --- Pipeline -------------------------------------------------------------
+
+// processSpotify runs the full pipeline: metadata (unless audioPath is a
+// test-provided synthetic file), download, upload, delete-original.
+func processSpotify(
+	ctx context.Context,
+	snd youtubeMediaSender,
+	log *slog.Logger,
+	queue DeferredQueuer,
+	owners ownerRecorder,
+	msg *telego.Message,
+	trackURL string,
+	audioPath string,
+) {
+	chatID := msg.Chat.ID
+	msgID := msg.GetMessageID()
+	threadID := msg.MessageThreadID
+	if spotifyTrackID(trackURL) == "" {
+		log.Warn("spotify: invalid track URL", "chat_id", chatID, "url", trackURL)
 		return
 	}
 
-	source, err := a.spotify.FindTrack(chat, id)
+	workDir, err := os.MkdirTemp("", "bidlobot-spotify-")
 	if err != nil {
-		a.log.Warn("spotify: lookup failed", "chat", chat, "error", err)
+		log.Error("spotify: creating temp dir", "chat_id", chatID, "error", err)
 		return
 	}
-	reply := &telego.ReplyParameters{MessageID: msg.GetMessageID()}
-	if source != 0 {
-		snd := a.youtubeCopySender()
-		if snd == nil {
-			return
-		}
-		_, err = snd.CopyMessage(ctx, &telego.CopyMessageParams{
-			ChatID: telego.ChatID{ID: chat}, FromChatID: telego.ChatID{ID: chat},
-			MessageID: source, MessageThreadID: msg.MessageThreadID,
-			ReplyParameters: reply, ProtectContent: msg.HasProtectedContent,
-			Caption: "https://open.spotify.com/track/" + id,
-		})
-		if err == nil {
-			return
-		}
-		var apiErr *telegoapi.Error
-		if !errors.As(err, &apiErr) || apiErr.ErrorCode != 400 ||
-			(apiErr.Description != "Bad Request: message to copy not found" &&
-				apiErr.Description != "Bad Request: message to forward not found") {
-			a.log.Warn("spotify: copy failed", "chat", chat, "error", err)
-			return
-		}
-		if err := a.spotify.ForgetTrack(chat, id, source); err != nil {
-			a.log.Warn("spotify: cannot remove deleted audio", "chat", chat, "error", err)
-		}
-	}
-	// Keep an empty library from answering every link in a busy group.
-	if ok, _ := a.cooldown.gate(chat, "spotify-missing", 5*time.Minute); ok {
-		_, err = a.sender.SendMessage(ctx, &telego.SendMessageParams{
-			ChatID: telego.ChatID{ID: chat}, MessageThreadID: msg.MessageThreadID,
-			ReplyParameters: reply,
-			Text:            "В библиотеке чата нет этого трека. Админ может добавить его, отправив аудио со ссылкой Spotify в подписи.",
-		})
+	defer os.RemoveAll(workDir)
+
+	meta := spotifyMeta{}
+	if audioPath == "" {
+		meta, err = spotifyLookup(ctx, spotifyTrackID(trackURL))
 		if err != nil {
-			a.log.Warn("spotify: hint failed", "chat", chat, "error", err)
+			if errors.Is(err, errNoTrack) {
+				log.Info("spotify: track unavailable, declining", "chat_id", chatID, "url", trackURL)
+				sendDecline(ctx, snd, log, chatID, msgID, threadID, publicPureFailure(), "spotify: decline note send failed")
+				return
+			}
+			log.Warn("spotify: metadata failed, queuing", "chat_id", chatID, "url", trackURL, "error", err)
+			enqueueRepostOrFail(ctx, snd, log, queue, msg, storage.DeferredSpotify, trackURL)
+			return
+		}
+		audioPath, err = spotifyDownload(ctx, meta, workDir)
+		if err != nil {
+			if errors.Is(err, errNoTrack) {
+				log.Info("spotify: audio unavailable, declining", "chat_id", chatID, "url", trackURL, "error", err)
+				sendDecline(ctx, snd, log, chatID, msgID, threadID, publicPureFailure(), "spotify: decline note send failed")
+				return
+			}
+			log.Warn("spotify: download failed, queuing", "chat_id", chatID, "url", trackURL, "error", err)
+			enqueueRepostOrFail(ctx, snd, log, queue, msg, storage.DeferredSpotify, trackURL)
+			return
 		}
 	}
+	defer os.Remove(audioPath)
+
+	rawCaption := msg.Caption
+	if rawCaption == "" {
+		rawCaption = msg.Text
+	}
+	_, out, tailErr := repostAudioTail(ctx, snd, log, owners, msg.From, chatID, msgID, threadID, audioPath,
+		repostCaption(msg.From.Username, msg.From.FirstName, rawCaption), meta.Title, meta.Artist, "spotify")
+	switch out {
+	case repostPermanent:
+		log.Warn("spotify: post rejected; leaving original intact", "chat_id", chatID, "error", tailErr)
+		sendDecline(ctx, snd, log, chatID, msgID, threadID, publicPureFailure(), "spotify: decline note send failed")
+	case repostTransient:
+		log.Warn("spotify: post failed transiently, queuing", "chat_id", chatID, "error", tailErr)
+		enqueueRepostOrFail(ctx, snd, log, queue, msg, storage.DeferredSpotify, trackURL)
+	}
+}
+
+// trySpotifyExport attempts the full metadata->download->upload->delete
+// cycle for a queued job. Returns nil on success (caller removes it from
+// the queue) and nil after a permanent failure (reported once, dropped);
+// only transient failures keep the job for the next /flush.
+func trySpotifyExport(
+	ctx context.Context,
+	snd youtubeMediaSender,
+	log *slog.Logger,
+	owners ownerRecorder,
+	chatID int64,
+	msgID, threadID int,
+	userID int64,
+	url, username, firstName, caption string,
+) error {
+	id := spotifyTrackID(url)
+	if id == "" {
+		return fmt.Errorf("%w: invalid spotify track URL", errDeferredPermanent)
+	}
+	workDir, err := os.MkdirTemp("", "bidlobot-spotify-")
+	if err != nil {
+		return fmt.Errorf("temp dir: %w", err)
+	}
+	defer os.RemoveAll(workDir)
+
+	meta, err := spotifyLookup(ctx, id)
+	if err != nil {
+		if errors.Is(err, errNoTrack) {
+			log.Info("spotify flush: track unavailable, dropping job", "chat_id", chatID, "url", url)
+			sendDecline(ctx, snd, log, chatID, msgID, threadID, publicPureFailure(), "spotify: decline note send failed")
+			return nil
+		}
+		return fmt.Errorf("metadata: %w", err)
+	}
+	audioPath, err := spotifyDownload(ctx, meta, workDir)
+	if err != nil {
+		if errors.Is(err, errNoTrack) {
+			log.Info("spotify flush: audio unavailable, dropping job", "chat_id", chatID, "url", url, "error", err)
+			sendDecline(ctx, snd, log, chatID, msgID, threadID, publicPureFailure(), "spotify: decline note send failed")
+			return nil
+		}
+		return fmt.Errorf("download: %w", err)
+	}
+	defer os.Remove(audioPath)
+
+	owner := &telego.User{ID: userID, Username: username, FirstName: firstName}
+	_, out, tailErr := repostAudioTail(ctx, snd, log, owners, owner, chatID, msgID, threadID, audioPath,
+		repostCaption(username, firstName, caption), meta.Title, meta.Artist, "spotify flush")
+	if out == repostPermanent {
+		log.Info("spotify flush: permanently rejected, dropping job",
+			"chat_id", chatID, "url", url, "error", tailErr)
+		sendDecline(ctx, snd, log, chatID, msgID, threadID, publicPureFailure(), "spotify: decline note send failed")
+		return nil
+	}
+	if tailErr != nil {
+		return fmt.Errorf("send: %w", tailErr)
+	}
+	return nil
 }

@@ -306,6 +306,9 @@ func (s *recCommentSender) SendAnimation(_ context.Context, p *telego.SendAnimat
 	return s.send(), nil
 }
 
+func (s *recCommentSender) SendAudio(_ context.Context, _ *telego.SendAudioParams) (*telego.Message, error) {
+	return nil, errNoMediaSend
+}
 func (s *recCommentSender) SendVideo(_ context.Context, p *telego.SendVideoParams) (*telego.Message, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

@@ -24,10 +24,10 @@ Telegram bot for IT-community supergroups: single Go binary, embedded `bbolt` da
 | **YouTube** | Strips `si=` and `is=` share-tracking params (entity-preserving copy-then-delete; leaves `code`/`pre` spans untouched) | Passive in supergroup |
 | **TikTok** | Video repost (`tikwm` → `yt-dlp`), photo slideshows with original audio, and comment quoting; bounded `ttSlot` concurrency and `/flush` retries | Passive in supergroup |
 | **Instagram** | Reel/post video repost via `yt-dlp` (optional `INSTAGRAM_PROXY` / `INSTAGRAM_COOKIES`), bounded `igSlot` concurrency, and `/flush` retries | Passive in supergroup |
-| **Spotify** | Reply to a track link with playable audio from the [chat library](docs/llm/50_telegram.md#spotify-track-links) | Everyone in supergroup |
+| **Spotify** | Track link repost: public oEmbed metadata + `yt-dlp`/`ffmpeg` audio download (mp3), attributed audio upload, bounded `spSlot` concurrency, and `/flush` retries ([details](docs/llm/50_telegram.md#spotify-track-links)) | Passive in supergroup |
 | **X / Twitter** | Single-message repost (text + photos/videos + canonical link) via FixTweet API with Russian auto-translation for non-ru/en posts | Passive in supergroup |
 | **Summarization** | `/summarize [N] [questions]` (alias `/итог`) — RAM-window digest via `omp` (DeepSeek V4 Flash) with estimated cost footer | Supergroup admins |
-| **Deferred retries** | `/flush` — replay your failed TikTok / Instagram exports and `/summarize` calls (48h TTL) | Everyone in supergroup |
+| **Deferred retries** | `/flush` — replay your failed TikTok / Instagram / Spotify exports and `/summarize` calls (48h TTL) | Everyone in supergroup |
 | **Inline menus** | `@bidlobot ...` — read-only games/stats launcher + native `inactive` (chat admins) and `professions` (directory & tech stacks) menus | Inline |
 | **Admission & greetings** | Owner-only installation gate (`BOT_OWNER_ID`, unauthorized adds trigger `LeaveChat`), opt-in math captcha (`CAPTCHA_ENABLED`), and birthday greetings (`BIRTHDAY_ENABLED`) | System / owner (`/chats` in DM) |
 
@@ -53,11 +53,15 @@ flowchart LR
 - **SSRF & subprocess hardening:** outbound media HTTP clients block loopback/private/link-local/CGNAT IPs in `DialContext` and validate HTTPS/allowlists on every redirect hop; `omp`, `yt-dlp`, and `ffprobe` run in isolated process groups (`Setpgid`) with hard timeouts and stripped secrets.
 - **Forum topics:** reposts, declines, `/summarize`, `/flush`, and cooldown notices preserve `MessageThreadID`.
 
-To add a Spotify track, a group admin uploads a shareable Telegram audio file
-with just its `https://open.spotify.com/track/…` link as the caption. Anyone
-in that group can then post the link to get an audio reply in the same topic.
-The bot keeps the original link and uses Telegram's copy of the recording.
-It does not download audio from Spotify.
+Posting an `https://open.spotify.com/track/…` link in a supergroup makes the
+bot read the track's public Spotify metadata (title and artist), download the
+best matching audio as mp3 through `yt-dlp` + `ffmpeg`, and post it as an
+attributed Telegram audio message in the same topic. The original link is
+deleted only after a confirmed send. Permanent failures (missing track, no
+search match, over 50 MiB, 4xx refusal) get one decline note; transient
+failures are queued for `/flush`. Spotify streams are DRM-protected, so no
+Spotify credentials or raw Spotify audio are used — the audio comes from the
+same `yt-dlp` ladder as TikTok and Instagram.
 
 ---
 

@@ -2,14 +2,23 @@ package bot
 
 import (
 	"context"
+	"crypto/tls"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/mymmrac/telego"
 	"github.com/mymmrac/telego/telegoapi"
 	th "github.com/mymmrac/telego/telegohandler"
 
-	"github.com/veschin/bidlobot/internal/shared"
 	"github.com/veschin/bidlobot/internal/storage"
 	"github.com/veschin/bidlobot/internal/testutil"
 )
@@ -48,102 +57,691 @@ func TestSpotifyLinks(t *testing.T) {
 	if got := spotifyTrack(msg); got != testTrackID {
 		t.Fatalf("caption link = %q", got)
 	}
+	if got := spotifyTrack(nil); got != "" {
+		t.Fatalf("nil message track = %q, want empty", got)
+	}
+	audio := ytTestMessage("")
+	audio.Audio = &telego.Audio{FileID: "audio"}
+	audio.Caption = testTrackURL
+	if got := spotifyTrack(audio); got != "" {
+		t.Fatalf("audio upload must not be treated as a request, got %q", got)
+	}
 }
 
-type spotifyFailingCopy struct {
-	multiClaimAPI
-	err error
+func TestSpotifyDecision(t *testing.T) {
+	tests := []struct {
+		name string
+		msg  *telego.Message
+		want bool
+	}{
+		{name: "valid link", msg: ytTestMessage(testTrackURL), want: true},
+		{name: "link in photo caption", msg: func() *telego.Message {
+			m := ytTestMessage("")
+			m.Photo = []telego.PhotoSize{{Width: 1, Height: 1}}
+			m.Caption = testTrackURL
+			return m
+		}(), want: true},
+		{name: "caption link", msg: func() *telego.Message {
+			m := ytTestMessage("")
+			m.Caption = "🎶"
+			m.CaptionEntities = []telego.MessageEntity{{Type: "text_link", Offset: 0, Length: 2, URL: testTrackURL}}
+			return m
+		}(), want: true},
+		{name: "video attachment", msg: func() *telego.Message {
+			m := ytTestMessage(testTrackURL)
+			m.Video = &telego.Video{}
+			return m
+		}(), want: false},
+		{name: "document attachment", msg: func() *telego.Message {
+			m := ytTestMessage(testTrackURL)
+			m.Document = &telego.Document{}
+			return m
+		}(), want: false},
+		{name: "audio message", msg: func() *telego.Message {
+			m := ytTestMessage("")
+			m.Audio = &telego.Audio{FileID: "audio"}
+			m.Caption = testTrackURL
+			return m
+		}(), want: false},
+		{name: "voice message", msg: func() *telego.Message {
+			m := ytTestMessage("")
+			m.Voice = &telego.Voice{FileID: "voice"}
+			m.Caption = testTrackURL
+			return m
+		}(), want: false},
+		{name: "bot sender", msg: func() *telego.Message {
+			m := ytTestMessage(testTrackURL)
+			m.From = &telego.User{ID: 100, IsBot: true}
+			return m
+		}(), want: false},
+		{name: "anonymous admin", msg: func() *telego.Message {
+			m := ytTestMessage(testTrackURL)
+			m.From = &telego.User{ID: 1087968824}
+			return m
+		}(), want: false},
+		{name: "channel sender", msg: func() *telego.Message {
+			m := ytTestMessage(testTrackURL)
+			m.SenderChat = &telego.Chat{ID: -100456}
+			return m
+		}(), want: false},
+		{name: "paid media", msg: func() *telego.Message {
+			m := ytTestMessage(testTrackURL)
+			m.PaidMedia = &telego.PaidMediaInfo{}
+			return m
+		}(), want: false},
+		{name: "paid post", msg: func() *telego.Message {
+			m := ytTestMessage(testTrackURL)
+			m.IsPaidPost = true
+			return m
+		}(), want: false},
+		{name: "zero message id", msg: func() *telego.Message {
+			m := ytTestMessage(testTrackURL)
+			m.MessageID = 0
+			return m
+		}(), want: false},
+		{name: "nil message", msg: nil, want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			act, id := spotifyDecision(tt.msg)
+			if act != tt.want {
+				t.Fatalf("act = %v, want %v", act, tt.want)
+			}
+			if tt.want && id != testTrackID {
+				t.Errorf("id = %q, want %q", id, testTrackID)
+			}
+			if !tt.want && id != "" {
+				t.Errorf("unexpected id %q", id)
+			}
+		})
+	}
 }
 
-func (s *spotifyFailingCopy) CopyMessage(context.Context, *telego.CopyMessageParams) (*telego.MessageID, error) {
-	return nil, s.err
+func spotifyTestHTTPClient(t *testing.T, handler http.Handler) *http.Client {
+	t.Helper()
+	srv := httptest.NewTLSServer(handler)
+	t.Cleanup(srv.Close)
+	transport := srv.Client().Transport.(*http.Transport).Clone()
+	transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+	transport.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, srv.Listener.Addr().String())
+	}
+	return &http.Client{Transport: transport}
 }
 
-func TestSpotifyDeletedAudio(t *testing.T) {
-	store, err := storage.NewBoltStore(filepath.Join(t.TempDir(), "music.db"))
+func TestFetchSpotifyMetaParsesOEmbed(t *testing.T) {
+	client := spotifyTestHTTPClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/oembed" {
+			t.Errorf("path = %q, want /oembed", r.URL.Path)
+		}
+		if got := r.URL.Query().Get("url"); got != testTrackURL {
+			t.Errorf("oembed url = %q, want %q", got, testTrackURL)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"title":"  Never\n Gonna & Give\tYou Up  ","author_name":"Rick Astley"}`))
+	}))
+	meta, err := fetchSpotifyMeta(context.Background(), client, testTrackID)
+	if err != nil {
+		t.Fatalf("fetchSpotifyMeta: %v", err)
+	}
+	if meta.Title != "Never Gonna & Give You Up" || meta.Artist != "Rick Astley" {
+		t.Fatalf("meta = %+v", meta)
+	}
+	if got := meta.query(); got != "Rick Astley - Never Gonna & Give You Up" {
+		t.Errorf("query = %q", got)
+	}
+	if got := spotifyCleanText(strings.Repeat("a", 300), 120); len([]rune(got)) != 120 {
+		t.Errorf("long metadata cleaned to %d runes, want 120", len([]rune(got)))
+	}
+}
+
+func TestFetchSpotifyMetaErrors(t *testing.T) {
+	tests := []struct {
+		name        string
+		status      int
+		body        string
+		wantNoTrack bool
+	}{
+		{name: "not found is permanent", status: http.StatusNotFound, body: `{"error":"not found"}`, wantNoTrack: true},
+		{name: "bad request is permanent", status: http.StatusBadRequest, body: `{}`, wantNoTrack: true},
+		{name: "server error is transient", status: http.StatusInternalServerError, body: `{}`, wantNoTrack: false},
+		{name: "rate limit is transient", status: http.StatusTooManyRequests, body: `{}`, wantNoTrack: false},
+		{name: "malformed json is transient", status: http.StatusOK, body: `not-json`, wantNoTrack: false},
+		{name: "empty title is permanent", status: http.StatusOK, body: `{"title":"  ","author_name":"X"}`, wantNoTrack: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client := spotifyTestHTTPClient(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(tt.status)
+				_, _ = w.Write([]byte(tt.body))
+			}))
+			_, err := fetchSpotifyMeta(context.Background(), client, testTrackID)
+			if err == nil {
+				t.Fatal("expected error")
+			}
+			if got := errors.Is(err, errNoTrack); got != tt.wantNoTrack {
+				t.Fatalf("errors.Is(errNoTrack) = %v, want %v (err=%v)", got, tt.wantNoTrack, err)
+			}
+		})
+	}
+}
+
+func TestSpotifyMetadataRejectsInvalidTrackID(t *testing.T) {
+	if _, err := fetchSpotifyMeta(context.Background(), spotifyHTTPClient, "short"); !errors.Is(err, errNoTrack) {
+		t.Fatalf("invalid id error = %v, want errNoTrack", err)
+	}
+}
+
+func TestDownloadSpotifyAudioSuccess(t *testing.T) {
+	workDir := t.TempDir()
+	argsFile := filepath.Join(workDir, "args")
+	bin, counter := writeStubYtDlp(t, 0,
+		`printf '%s\n' "$@" > "`+argsFile+`"`,
+		`printf 'audio' > "`+workDir+`/video.mp3"`,
+	)
+	useStubYtDlp(t, bin)
+
+	path, err := downloadSpotifyAudio(context.Background(), spotifyMeta{
+		Title: "Never Gonna Give You Up", Artist: "Rick Astley",
+	}, workDir)
+	if err != nil {
+		t.Fatalf("downloadSpotifyAudio: %v", err)
+	}
+	if path != filepath.Join(workDir, "video.mp3") {
+		t.Errorf("path = %q", path)
+	}
+	if n := countCalls(t, counter); n != 1 {
+		t.Errorf("attempts = %d, want 1", n)
+	}
+	args, err := os.ReadFile(argsFile)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer store.Close()
-	lib := storage.NewSpotifyRepo(store.DB())
+	got := string(args)
+	for _, want := range []string{
+		"-f\nba/b\n",
+		"-x\n",
+		"--audio-format\nmp3\n",
+		"--audio-quality\n0\n",
+		"--no-playlist\n",
+		"--\nytsearch1:Rick Astley - Never Gonna Give You Up\n",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("argv missing %q; got:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "https://ytsearch1") {
+		t.Errorf("ytsearch target must not be scheme-prefixed; got:\n%s", got)
+	}
+}
+
+func TestDownloadSpotifyAudioPermanentStopsAfterFirstAttempt(t *testing.T) {
+	workDir := t.TempDir()
+	bin, counter := writeStubYtDlp(t, 1, `echo "ERROR: [youtube:search] No results" >&2`)
+	useStubYtDlp(t, bin)
+
+	_, err := downloadSpotifyAudio(context.Background(), spotifyMeta{Title: "Nope", Artist: "Nobody"}, workDir)
+	if !errors.Is(err, errNoTrack) {
+		t.Fatalf("err = %v, want errNoTrack", err)
+	}
+	if n := countCalls(t, counter); n != 1 {
+		t.Errorf("attempts = %d, want 1", n)
+	}
+}
+
+func TestDownloadSpotifyAudioRetriesTransient(t *testing.T) {
+	workDir := t.TempDir()
+	bin, counter := writeStubYtDlp(t, 1, `echo "ERROR: Unable to download webpage: Could not resolve host" >&2`)
+	useStubYtDlp(t, bin)
+
+	_, err := downloadSpotifyAudio(context.Background(), spotifyMeta{Title: "Song", Artist: "Artist"}, workDir)
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if errors.Is(err, errNoTrack) {
+		t.Fatalf("network failure classified permanent: %v", err)
+	}
+	if n := countCalls(t, counter); n != downloadAttempts {
+		t.Errorf("attempts = %d, want %d", n, downloadAttempts)
+	}
+}
+
+func stubSpotifySeams(t *testing.T, meta spotifyMeta, lookupErr, downloadErr error, audio []byte) {
+	t.Helper()
+	origLookup, origDownload := spotifyLookup, spotifyDownload
+	t.Cleanup(func() { spotifyLookup, spotifyDownload = origLookup, origDownload })
+	spotifyLookup = func(context.Context, string) (spotifyMeta, error) {
+		return meta, lookupErr
+	}
+	spotifyDownload = func(_ context.Context, _ spotifyMeta, workDir string) (string, error) {
+		if downloadErr != nil {
+			return "", downloadErr
+		}
+		p := filepath.Join(workDir, "audio.mp3")
+		if err := os.WriteFile(p, audio, 0o600); err != nil {
+			return "", err
+		}
+		return p, nil
+	}
+}
+
+func TestProcessSpotifyDownloadsAndRepostsAudio(t *testing.T) {
+	stubSpotifySeams(t, spotifyMeta{Title: "Never Gonna Give You Up", Artist: "Rick Astley"}, nil, nil, []byte("fake mp3"))
+	snd := &recYTSender{}
+	owners := &recOwners{}
+	q := &fakeDeferredQueue{}
+	msg := ytTestMessage(testTrackURL)
+	msg.MessageID = 55
+	msg.MessageThreadID = 7
+	msg.Text = "слушай " + testTrackURL
+
+	processSpotify(context.Background(), snd, slog.New(slog.DiscardHandler), q, owners, msg, testTrackURL, "")
+
+	if len(snd.Audios) != 1 {
+		t.Fatalf("expected 1 SendAudio, got %d", len(snd.Audios))
+	}
+	a := snd.Audios[0]
+	if a.ChatID.ID != msg.Chat.ID || a.MessageThreadID != 7 {
+		t.Errorf("chat/thread = %d/%d, want %d/7", a.ChatID.ID, a.MessageThreadID, msg.Chat.ID)
+	}
+	if a.ParseMode != telego.ModeHTML {
+		t.Errorf("ParseMode = %s, want %s", a.ParseMode, telego.ModeHTML)
+	}
+	if !strings.Contains(a.Caption, "alice") || !strings.Contains(a.Caption, testTrackURL) {
+		t.Errorf("caption = %q, want attribution and original text", a.Caption)
+	}
+	if a.Title != "Never Gonna Give You Up" || a.Performer != "Rick Astley" {
+		t.Errorf("title/performer = %q/%q", a.Title, a.Performer)
+	}
+	if a.Audio.File == nil {
+		t.Error("audio upload missing file body")
+	}
+	if len(snd.Deletes) != 1 || snd.Deletes[0].ChatID.ID != msg.Chat.ID || snd.Deletes[0].MessageID != 55 {
+		t.Fatalf("deletes = %+v, want original message 55", snd.Deletes)
+	}
+	if calls := owners.recorded(); len(calls) != 1 || calls[0] != "-1001234567890:1008:200" {
+		t.Fatalf("owner calls = %v", calls)
+	}
+	if len(q.jobs) != 0 || len(snd.Messages) != 0 {
+		t.Fatalf("unexpected queue/decline: jobs=%d messages=%d", len(q.jobs), len(snd.Messages))
+	}
+}
+
+func TestProcessSpotifyDownloadFailureQueues(t *testing.T) {
+	stubSpotifySeams(t, spotifyMeta{Title: "Song", Artist: "Artist"}, nil, errors.New("dial tcp: connection refused"), nil)
+	q := &fakeDeferredQueue{}
+	snd := &recYTSender{}
+	msg := ytTestMessage(testTrackURL)
+	msg.MessageID = 42
+	msg.MessageThreadID = 7
+	msg.Text = "подпись"
+
+	processSpotify(context.Background(), snd, slog.New(slog.DiscardHandler), q, nil, msg, testTrackURL, "")
+
+	if len(q.jobs) != 1 {
+		t.Fatalf("expected 1 queued job, got %d", len(q.jobs))
+	}
+	job := q.jobs[0]
+	if job.Type != storage.DeferredSpotify || job.UserID != 200 || job.MessageID != 42 {
+		t.Errorf("job = %+v", job)
+	}
+	var p storage.RepostPayload
+	if err := json.Unmarshal(job.Payload, &p); err != nil {
+		t.Fatalf("payload: %v", err)
+	}
+	if p.URL != testTrackURL || p.Username != "alice" || p.FirstName != "Alice" ||
+		p.Caption != "подпись" || p.MessageThreadID != 7 {
+		t.Errorf("payload = %+v", p)
+	}
+	if len(snd.Messages) != 0 || len(snd.Deletes) != 0 || len(snd.Audios) != 0 {
+		t.Fatalf("failed download must stay silent and keep original: %+v", snd)
+	}
+}
+
+func TestProcessSpotifyLookupNoTrackDeclines(t *testing.T) {
+	stubSpotifySeams(t, spotifyMeta{}, errNoTrack, nil, nil)
+	q := &fakeDeferredQueue{}
+	snd := &recYTSender{}
+	msg := ytTestMessage(testTrackURL)
+
+	processSpotify(context.Background(), snd, slog.New(slog.DiscardHandler), q, nil, msg, testTrackURL, "")
+
+	if len(q.jobs) != 0 {
+		t.Errorf("permanent metadata failure must not queue, got %d", len(q.jobs))
+	}
+	if len(snd.Messages) != 1 || !failureCatalogContains(snd.Messages[0].Text) {
+		t.Fatalf("expected catalogue decline, got %+v", snd.Messages)
+	}
+	if len(snd.Deletes) != 0 {
+		t.Error("original must be kept")
+	}
+}
+
+func TestProcessSpotifyDownloadPermanentDeclines(t *testing.T) {
+	stubSpotifySeams(t, spotifyMeta{Title: "Song", Artist: "Artist"}, nil, errNoTrack, nil)
+	q := &fakeDeferredQueue{}
+	snd := &recYTSender{}
+	msg := ytTestMessage(testTrackURL)
+
+	processSpotify(context.Background(), snd, slog.New(slog.DiscardHandler), q, nil, msg, testTrackURL, "")
+
+	if len(q.jobs) != 0 {
+		t.Errorf("permanent download failure must not queue, got %d", len(q.jobs))
+	}
+	if len(snd.Messages) != 1 || !failureCatalogContains(snd.Messages[0].Text) {
+		t.Fatalf("expected catalogue decline, got %+v", snd.Messages)
+	}
+}
+
+func TestProcessSpotifyDownloadFailureNoQueueDeclines(t *testing.T) {
+	stubSpotifySeams(t, spotifyMeta{Title: "Song", Artist: "Artist"}, nil, errors.New("timeout"), nil)
+	snd := &recYTSender{}
+	processSpotify(context.Background(), snd, slog.New(slog.DiscardHandler), nil, nil, ytTestMessage(testTrackURL), testTrackURL, "")
+	if len(snd.Messages) != 1 || !failureCatalogContains(snd.Messages[0].Text) {
+		t.Fatalf("expected catalogue decline, got %+v", snd.Messages)
+	}
+}
+
+func TestProcessSpotifyTooLargeDeclines(t *testing.T) {
+	dir := t.TempDir()
+	audioPath := filepath.Join(dir, "big.mp3")
+	f, err := os.Create(audioPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(maxAudioSize + 1); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	f.Close()
+
+	q := &fakeDeferredQueue{}
+	snd := &recYTSender{}
+	processSpotify(context.Background(), snd, slog.New(slog.DiscardHandler), q, nil, ytTestMessage(testTrackURL), testTrackURL, audioPath)
+
+	if len(snd.Audios) != 0 {
+		t.Errorf("oversized audio uploaded: %d", len(snd.Audios))
+	}
+	if len(q.jobs) != 0 {
+		t.Errorf("oversized audio queued: %d", len(q.jobs))
+	}
+	if len(snd.Messages) != 1 || !failureCatalogContains(snd.Messages[0].Text) {
+		t.Fatalf("expected catalogue decline, got %+v", snd.Messages)
+	}
+	if len(snd.Deletes) != 0 {
+		t.Error("original must be kept")
+	}
+}
+
+func TestProcessSpotifySendOutcomes(t *testing.T) {
+	newAudioFile := func(t *testing.T) string {
+		t.Helper()
+		audioPath := filepath.Join(t.TempDir(), "track.mp3")
+		if err := os.WriteFile(audioPath, []byte("fake mp3"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return audioPath
+	}
+
+	t.Run("permanent rejection declines", func(t *testing.T) {
+		audioPath := newAudioFile(t)
+		q := &fakeDeferredQueue{}
+		snd := &recYTSender{AudioErr: &telegoapi.Error{ErrorCode: 400, Description: "Bad Request: file is too big"}}
+		processSpotify(context.Background(), snd, slog.New(slog.DiscardHandler), q, nil, ytTestMessage(testTrackURL), testTrackURL, audioPath)
+		if len(q.jobs) != 0 || len(snd.Deletes) != 0 {
+			t.Fatalf("permanent rejection must not queue/delete: jobs=%d deletes=%d", len(q.jobs), len(snd.Deletes))
+		}
+		if len(snd.Messages) != 1 || !failureCatalogContains(snd.Messages[0].Text) {
+			t.Fatalf("expected catalogue decline, got %+v", snd.Messages)
+		}
+	})
+
+	t.Run("transport failure queues", func(t *testing.T) {
+		audioPath := newAudioFile(t)
+		q := &fakeDeferredQueue{}
+		snd := &recYTSender{AudioErr: errors.New("fasthttp do request: timeout")}
+		processSpotify(context.Background(), snd, slog.New(slog.DiscardHandler), q, nil, ytTestMessage(testTrackURL), testTrackURL, audioPath)
+		if len(q.jobs) != 1 || q.jobs[0].Type != storage.DeferredSpotify {
+			t.Fatalf("expected queued spotify job, got %+v", q.jobs)
+		}
+		if len(snd.Messages) != 0 || len(snd.Deletes) != 0 {
+			t.Fatalf("transient failure must stay silent and keep original: messages=%d deletes=%d", len(snd.Messages), len(snd.Deletes))
+		}
+	})
+
+	t.Run("delete failure keeps repost", func(t *testing.T) {
+		audioPath := newAudioFile(t)
+		snd := &recYTSender{DeleteErr: errors.New("no delete right")}
+		processSpotify(context.Background(), snd, slog.New(slog.DiscardHandler), nil, nil, ytTestMessage(testTrackURL), testTrackURL, audioPath)
+		if len(snd.Audios) != 1 || len(snd.Deletes) != 1 || len(snd.Messages) != 0 {
+			t.Fatalf("audios=%d deletes=%d messages=%d", len(snd.Audios), len(snd.Deletes), len(snd.Messages))
+		}
+	})
+}
+
+type zeroIDAudioSender struct {
+	recYTSender
+}
+
+func (z *zeroIDAudioSender) SendAudio(_ context.Context, p *telego.SendAudioParams) (*telego.Message, error) {
+	z.mu.Lock()
+	defer z.mu.Unlock()
+	z.Audios = append(z.Audios, p)
+	return &telego.Message{MessageID: 0}, nil
+}
+
+func TestProcessSpotifyZeroMessageIDKeepsOriginal(t *testing.T) {
+	dir := t.TempDir()
+	audioPath := filepath.Join(dir, "track.mp3")
+	if err := os.WriteFile(audioPath, []byte("fake mp3"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	zs := &zeroIDAudioSender{}
+	q := &fakeDeferredQueue{}
+	processSpotify(context.Background(), zs, slog.New(slog.DiscardHandler), q, nil, ytTestMessage(testTrackURL), testTrackURL, audioPath)
+	if len(zs.Deletes) != 0 {
+		t.Fatalf("original deleted after zero message ID")
+	}
+	if len(q.jobs) != 1 || q.jobs[0].Type != storage.DeferredSpotify {
+		t.Fatalf("zero message ID must be queued, got %+v", q.jobs)
+	}
+}
+
+func TestSpotifySlotOverflowQueues(t *testing.T) {
+	spSlot <- struct{}{}
+	defer func() { <-spSlot }()
+
+	q := newSigQueue()
+	rec := &recYTSender{}
+	a := &App{sender: multiClaimAPI{MockAPI: testutil.NewMockAPI(), rec: rec}, log: testLogger(), deferredQ: q}
+	group := &th.HandlerGroup{}
+	group.Use(contentClaimMiddleware())
+	group.Use(spotifyReposter(a))
+
+	msg := ytTestMessage(testTrackURL)
+	if err := group.HandleUpdate(context.Background(), nil, telego.Update{UpdateID: 1, Message: msg}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-q.ch:
+	case <-time.After(2 * time.Second):
+		t.Fatal("busy spotify slot must enqueue the link")
+	}
+	jobs := q.queued()
+	if len(jobs) != 1 || jobs[0].Type != storage.DeferredSpotify {
+		t.Fatalf("expected one deferred spotify job, got %+v", jobs)
+	}
+	var p storage.RepostPayload
+	if err := json.Unmarshal(jobs[0].Payload, &p); err != nil {
+		t.Fatal(err)
+	}
+	if p.URL != testTrackURL {
+		t.Errorf("queued URL = %q, want %q", p.URL, testTrackURL)
+	}
+}
+
+func waitSpotifyIdle(t *testing.T) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		select {
+		case spSlot <- struct{}{}:
+			<-spSlot
+			return
+		default:
+			if time.Now().After(deadline) {
+				t.Fatal("spotify slot was never released")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+}
+
+func TestSpotifyMiddlewareDispatchesAndIgnoresUploads(t *testing.T) {
+	stubSpotifySeams(t, spotifyMeta{}, errNoTrack, nil, nil)
+	rec := &recYTSender{}
+	q := newSigQueue()
+	a := &App{sender: multiClaimAPI{MockAPI: testutil.NewMockAPI(), rec: rec}, log: testLogger(), deferredQ: q}
+	group := &th.HandlerGroup{}
+	group.Use(contentClaimMiddleware())
+	group.Use(spotifyReposter(a))
+
+	upload := ytTestMessage("")
+	upload.Caption = testTrackURL
+	upload.Audio = &telego.Audio{FileID: "audio"}
+	if err := group.HandleUpdate(context.Background(), nil, telego.Update{Message: upload}); err != nil {
+		t.Fatal(err)
+	}
 	request := ytTestMessage(testTrackURL)
-	if err := lib.SaveTrack(request.Chat.ID, testTrackID, 10); err != nil {
+	request.MessageID = 55
+	request.MessageThreadID = 7
+	if err := group.HandleUpdate(context.Background(), nil, telego.Update{Message: request}); err != nil {
 		t.Fatal(err)
 	}
-	rec := &recYTSender{}
-	sender := &spotifyFailingCopy{multiClaimAPI: multiClaimAPI{MockAPI: testutil.NewMockAPI(), rec: rec}}
-	a := &App{sender: sender, log: testLogger(), cooldown: newCooldown(), spotify: lib}
-	sender.err = context.DeadlineExceeded
-	a.handleSpotify(context.Background(), request, testTrackID)
-	if got, err := lib.FindTrack(request.Chat.ID, testTrackID); got != 10 || err != nil || len(rec.Messages) != 0 {
-		t.Fatalf("timeout invalidated source: %d, %v", got, err)
+	waitSpotifyIdle(t)
+	if len(rec.Messages) != 1 || !failureCatalogContains(rec.Messages[0].Text) {
+		t.Fatalf("expected one catalogue decline, got %+v", rec.Messages)
 	}
-	sender.err = &telegoapi.Error{ErrorCode: 400, Description: "Bad Request: message to copy not found"}
-	a.handleSpotify(context.Background(), request, testTrackID)
-	if got, err := lib.FindTrack(request.Chat.ID, testTrackID); got != 0 || err != nil || len(rec.Messages) != 1 {
-		t.Fatalf("stale source: %d, %v, hints %d", got, err, len(rec.Messages))
+	if rec.Messages[0].MessageThreadID != 7 || rec.Messages[0].ReplyParameters == nil || rec.Messages[0].ReplyParameters.MessageID != 55 {
+		t.Errorf("decline must reply in topic 7 to message 55: %+v", rec.Messages[0])
+	}
+	if len(rec.Deletes) != 0 || len(q.queued()) != 0 {
+		t.Fatalf("declined link must stay intact and unqueued: deletes=%d jobs=%d", len(rec.Deletes), len(q.queued()))
 	}
 }
 
-func TestSpotifyGroupLibrary(t *testing.T) {
-	store, err := storage.NewBoltStore(filepath.Join(t.TempDir(), "music.db"))
-	if err != nil {
-		t.Fatal(err)
+func TestSpotifyMixedMessageClaimedByYouTube(t *testing.T) {
+	lookupCalled := false
+	origLookup, origDownload := spotifyLookup, spotifyDownload
+	spotifyLookup = func(context.Context, string) (spotifyMeta, error) {
+		lookupCalled = true
+		return spotifyMeta{}, errNoTrack
 	}
-	defer store.Close()
+	spotifyDownload = func(context.Context, spotifyMeta, string) (string, error) {
+		t.Error("spotify download must not run on a claimed message")
+		return "", errors.New("unexpected")
+	}
+	defer func() { spotifyLookup, spotifyDownload = origLookup, origDownload }()
+
 	rec := &recYTSender{}
-	api := multiClaimAPI{MockAPI: testutil.NewMockAPI(), rec: rec}
-	a := &App{sender: api, log: testLogger(), cooldown: newCooldown(), adminCache: shared.NewAdminCache(api, 999, testLogger())}
-	a.AttachSpotifyLibrary(storage.NewSpotifyRepo(store.DB()))
+	a := &App{sender: multiClaimAPI{MockAPI: testutil.NewMockAPI(), rec: rec}, log: testLogger(), deferredQ: newSigQueue()}
 	group := &th.HandlerGroup{}
 	group.Use(contentClaimMiddleware())
 	group.Use(youtubeSanitizer(a))
 	group.Use(spotifyReposter(a))
-	send := func(msg *telego.Message) {
-		t.Helper()
-		if err := group.HandleUpdate(context.Background(), nil, telego.Update{Message: msg}); err != nil {
-			t.Fatal(err)
+	msg := ytTestMessage("https://youtu.be/dQw4w9WgXcQ?si=abc " + testTrackURL)
+	if err := group.HandleUpdate(context.Background(), nil, telego.Update{UpdateID: 1, Message: msg}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(30 * time.Millisecond)
+	if lookupCalled {
+		t.Fatal("spotify middleware ran on a message already claimed by YouTube")
+	}
+	if len(rec.Messages) != 1 || len(rec.Audios) != 0 {
+		t.Fatalf("messages=%d audios=%d, want one cleaned YouTube text and no Spotify audio", len(rec.Messages), len(rec.Audios))
+	}
+	if !strings.Contains(rec.Messages[0].Text, "https://youtu.be/dQw4w9WgXcQ") {
+		t.Errorf("sanitized text = %q", rec.Messages[0].Text)
+	}
+}
+
+func TestTrySpotifyExportPolicies(t *testing.T) {
+	t.Run("no track drops job after decline", func(t *testing.T) {
+		stubSpotifySeams(t, spotifyMeta{}, errNoTrack, nil, nil)
+		snd := &recYTSender{}
+		err := trySpotifyExport(context.Background(), snd, slog.New(slog.DiscardHandler), nil,
+			-100123, 42, 7, 200, testTrackURL, "alice", "Alice", "caption")
+		if err != nil {
+			t.Fatalf("err = %v, want nil so the job is dropped", err)
 		}
+		if len(snd.Messages) != 1 || !failureCatalogContains(snd.Messages[0].Text) {
+			t.Fatalf("expected catalogue decline, got %+v", snd.Messages)
+		}
+		if len(snd.Deletes) != 0 {
+			t.Error("failed export must not delete original")
+		}
+	})
+
+	t.Run("4xx send drops job", func(t *testing.T) {
+		stubSpotifySeams(t, spotifyMeta{Title: "Song", Artist: "Artist"}, nil, nil, []byte("fake mp3"))
+		snd := &recYTSender{AudioErr: &telegoapi.Error{ErrorCode: 400, Description: "Bad Request: file is too big"}}
+		err := trySpotifyExport(context.Background(), snd, slog.New(slog.DiscardHandler), nil,
+			-100123, 42, 7, 200, testTrackURL, "alice", "Alice", "caption")
+		if err != nil {
+			t.Fatalf("err = %v, want nil", err)
+		}
+		if len(snd.Messages) != 1 || !failureCatalogContains(snd.Messages[0].Text) {
+			t.Fatalf("expected catalogue decline, got %+v", snd.Messages)
+		}
+	})
+
+	t.Run("transport send keeps job", func(t *testing.T) {
+		stubSpotifySeams(t, spotifyMeta{Title: "Song", Artist: "Artist"}, nil, nil, []byte("fake mp3"))
+		snd := &recYTSender{AudioErr: errors.New("fasthttp do request: timeout")}
+		err := trySpotifyExport(context.Background(), snd, slog.New(slog.DiscardHandler), nil,
+			-100123, 42, 7, 200, testTrackURL, "alice", "Alice", "caption")
+		if err == nil {
+			t.Fatal("transport failure must keep job")
+		}
+		if len(snd.Messages) != 0 {
+			t.Fatalf("replayable failure must stay silent: %+v", snd.Messages)
+		}
+	})
+}
+
+func TestFlushSpotifyJob(t *testing.T) {
+	stubSpotifySeams(t, spotifyMeta{Title: "Song", Artist: "Artist"}, nil, nil, []byte("fake mp3"))
+	store, err := storage.NewBoltStore(filepath.Join(t.TempDir(), "flush.db"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	upload := ytTestMessage("")
-	upload.Caption = testTrackURL + "?si=private"
-	upload.Audio = &telego.Audio{FileID: "audio"}
-	api.AdminIDs[-upload.Chat.ID] = []int64{123}
-	send(upload) // regular member
-	upload.From.ID = 123
-	upload.HasProtectedContent = true
-	send(upload)
-	upload.HasProtectedContent = false
-	upload.Caption = "unrelated " + testTrackURL
-	send(upload)
-	request := ytTestMessage(testTrackURL)
-	request.MessageID = 55
-	request.MessageThreadID = 7
-	send(request)
-	send(request)
-	if len(rec.Copies) != 0 || len(rec.Messages) != 1 {
-		t.Fatal("invalid binding or repeated missing-track hint")
+	defer store.Close()
+	q := storage.NewDeferredRepo(store.DB())
+	ctx := context.Background()
+	payload, _ := json.Marshal(storage.RepostPayload{
+		URL: testTrackURL, Username: "alice", FirstName: "Alice", Caption: "cap", MessageThreadID: 7,
+	})
+	if err := q.Enqueue(ctx, storage.DeferredJob{
+		UserID: 200, Type: storage.DeferredSpotify, ChatID: -1001234567890, MessageID: 42,
+		Payload: payload, CreatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
 	}
-	upload.Caption = testTrackURL
-	send(upload)
-	other := *request
-	other.Chat.ID--
-	send(&other)
-	bot := *request
-	bot.From = &telego.User{ID: 1, IsBot: true}
-	send(&bot)
-	if len(rec.Copies) != 0 {
-		t.Fatal("echoed upload, copied across chats or answered a bot")
+	jobs, err := q.ListByUser(ctx, 200)
+	if err != nil || len(jobs) != 1 {
+		t.Fatalf("jobs = %d, err=%v", len(jobs), err)
 	}
-	send(request)
-	send(ytTestMessage("https://youtu.be/abc?si=123 " + testTrackURL))
-	if len(rec.Copies) != 1 {
-		t.Fatalf("got %d copies, want one", len(rec.Copies))
+	rec := &recYTSender{}
+	a := &App{sender: multiClaimAPI{MockAPI: testutil.NewMockAPI(), rec: rec}, log: discardLogger(), deferredQ: q}
+	a.flushDeferredJobs(200, -1001234567890, 7, jobs)
+	if len(rec.Audios) != 1 || rec.Audios[0].MessageThreadID != 7 {
+		t.Fatalf("expected audio in thread 7, got %+v", rec.Audios)
 	}
-	p := rec.Copies[0]
-	if p.FromChatID.ID != request.Chat.ID || p.ChatID.ID != request.Chat.ID ||
-		p.MessageID != upload.MessageID || p.Caption != testTrackURL || p.MessageThreadID != 7 ||
-		p.ReplyParameters == nil || p.ReplyParameters.MessageID != request.MessageID {
-		t.Fatalf("unexpected audio reply: %+v", p)
+	if len(rec.Deletes) != 1 || rec.Deletes[0].MessageID != 42 {
+		t.Fatalf("expected original 42 deleted, got %+v", rec.Deletes)
+	}
+	rem, err := q.ListByUser(ctx, 200)
+	if err != nil || len(rem) != 0 {
+		t.Fatalf("completed spotify job remained: %d, err=%v", len(rem), err)
 	}
 }

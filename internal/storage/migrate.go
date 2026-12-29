@@ -134,12 +134,6 @@ func MigrateChatID(_ context.Context, db *bolt.DB, oldAbs, newAbs int64) (*Migra
 		if err := pruneTikTokVideos(tx, oldAbs, report); err != nil {
 			return fmt.Errorf("tiktokvideos: %w", err)
 		}
-		// Telegram assigns new message IDs when a group migrates.
-		if tracks := tx.Bucket(bktSpotifyTracks); tracks != nil && tracks.Bucket(ChatKey(oldAbs)) != nil {
-			if err := tracks.DeleteBucket(ChatKey(oldAbs)); err != nil {
-				return fmt.Errorf("spotify: %w", err)
-			}
-		}
 		return nil
 	})
 	if err != nil {

@@ -2,10 +2,16 @@
 
 ## Spotify track links (2026-12-29)
 
-- Added [same-chat audio replies](50_telegram.md#spotify-track-links) for
-  supergroup members. Admins populate each library with Telegram audio.
-- No Spotify credentials or external downloads. Live playback still needs
-  confirmation in Telegram. No deployment.
+- Reworked [Spotify links](50_telegram.md#spotify-track-links) into a real
+  repost pipeline: public oEmbed metadata (title/artist) + `yt-dlp`/`ffmpeg`
+  audio download (mp3) + attributed `sendAudio` + original deletion after a
+  confirmed send, with `spSlot` (1), deferred `/flush` retries and the same
+  decline/permanent rules as TikTok/Instagram.
+- Removed the temporary group audio library (`SpotifyRepo`, `spotify_tracks`
+  bucket, admin caption indexing and `copyMessage` path).
+- Spotify streams are DRM-protected: no Spotify credentials or raw Spotify
+  audio; audio comes from the `yt-dlp` YouTube search ladder. Live download +
+  upload still needs deployment confirmation. No deployment.
 
 ## Repost attribution fixes (2026-12-23)
 

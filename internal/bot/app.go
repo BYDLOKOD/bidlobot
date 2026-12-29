@@ -102,7 +102,6 @@ type App struct {
 	// (default) means quotes always stand alone and reposts are not
 	// recorded.
 	tiktokVideos tiktokVideoIndex
-	spotify      spotifyLibrary
 	// repReactor is the reaction->rep pipeline (👍 +rep, 👎/🤡 -rep).
 	// nil (default) means reactions are ignored for reputation.
 	repReactor *repReactor
@@ -185,11 +184,6 @@ func (a *App) SetInstagramOptions(opts InstagramDownloadOptions) {
 // Call before Run; nil (not wired) leaves quotes standalone.
 func (a *App) AttachTikTokVideoIndex(v tiktokVideoIndex) {
 	a.tiktokVideos = v
-}
-
-// AttachSpotifyLibrary enables same-chat audio replies. Call before Run.
-func (a *App) AttachSpotifyLibrary(lib spotifyLibrary) {
-	a.spotify = lib
 }
 
 // AttachRepReactions wires the reaction->rep pipeline (👍 +rep, 👎/🤡 -rep

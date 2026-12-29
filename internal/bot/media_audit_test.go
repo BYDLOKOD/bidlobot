@@ -35,6 +35,7 @@ func TestM1ProductionClientsBlockLoopbackAndHTTP(t *testing.T) {
 	for name, client := range map[string]*http.Client{
 		"tiktokCommentHTTPClient": tiktokCommentHTTPClient,
 		"xpostHTTPClient":         xpostHTTPClient,
+		"spotifyHTTPClient":       spotifyHTTPClient,
 	} {
 		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL, nil)
 		if err != nil {
@@ -433,6 +434,24 @@ func (m multiClaimAPI) CopyMessages(ctx context.Context, p *telego.CopyMessagesP
 }
 func (m multiClaimAPI) DeleteMessage(ctx context.Context, p *telego.DeleteMessageParams) error {
 	return m.rec.DeleteMessage(ctx, p)
+}
+func (m multiClaimAPI) SendPhoto(ctx context.Context, p *telego.SendPhotoParams) (*telego.Message, error) {
+	return m.rec.SendPhoto(ctx, p)
+}
+func (m multiClaimAPI) SendVideo(ctx context.Context, p *telego.SendVideoParams) (*telego.Message, error) {
+	return m.rec.SendVideo(ctx, p)
+}
+func (m multiClaimAPI) SendAudio(ctx context.Context, p *telego.SendAudioParams) (*telego.Message, error) {
+	return m.rec.SendAudio(ctx, p)
+}
+func (m multiClaimAPI) SendAnimation(ctx context.Context, p *telego.SendAnimationParams) (*telego.Message, error) {
+	return m.rec.SendAnimation(ctx, p)
+}
+func (m multiClaimAPI) SendDocument(ctx context.Context, p *telego.SendDocumentParams) (*telego.Message, error) {
+	return m.rec.SendDocument(ctx, p)
+}
+func (m multiClaimAPI) SendMediaGroup(ctx context.Context, p *telego.SendMediaGroupParams) ([]telego.Message, error) {
+	return m.rec.SendMediaGroup(ctx, p)
 }
 
 func TestM11MultiPlatformClaimGuardAndZeroIDAndTikwmPaceCancel(t *testing.T) {

@@ -426,14 +426,20 @@ var ytDlpBinary = "yt-dlp"
 type ytDlpRun struct {
 	args     []string
 	classify func(output []byte) error
+	// literalTarget keeps rawURL verbatim instead of prepending https://,
+	// for yt-dlp pseudo-URLs such as ytsearch1:<query>.
+	literalTarget bool
 }
 
 // ytDlpRetry runs yt-dlp up to downloadAttempts times, each attempt under
 // its own deadline, cleaning partial download artifacts between failed
-// attempts. A permanent "no video" answer (errNoVideo) or context
-// cancellation stops the ladder.
+// attempts. A permanent "no video" / "no track" answer (errNoVideo,
+// errNoTrack) or context cancellation stops the ladder.
 func ytDlpRetry(ctx context.Context, rawURL, workDir string, run ytDlpRun) (string, error) {
-	dlURL := ensureScheme(rawURL)
+	dlURL := rawURL
+	if !run.literalTarget {
+		dlURL = ensureScheme(rawURL)
+	}
 
 	var lastErr error
 	for attempt := 1; attempt <= downloadAttempts; attempt++ {
@@ -445,7 +451,7 @@ func ytDlpRetry(ctx context.Context, rawURL, workDir string, run ytDlpRun) (stri
 			return path, nil
 		}
 		cleanAttemptArtifacts(workDir)
-		if errors.Is(err, errNoVideo) {
+		if errors.Is(err, errNoVideo) || errors.Is(err, errNoTrack) {
 			return "", err
 		}
 		lastErr = fmt.Errorf("yt-dlp attempt %d: %w", attempt, err)

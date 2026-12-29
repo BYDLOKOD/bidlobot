@@ -283,11 +283,13 @@ type recYTSender struct {
 	GroupCopies []*telego.CopyMessagesParams
 	Photos      []*telego.SendPhotoParams
 	Videos      []*telego.SendVideoParams
+	Audios      []*telego.SendAudioParams
 	Animations  []*telego.SendAnimationParams
 	Documents   []*telego.SendDocumentParams
 	MediaGroups []*telego.SendMediaGroupParams
 	GroupErr    error
 	VideoErr    error
+	AudioErr    error
 }
 
 func (r *recYTSender) SendMessage(_ context.Context, p *telego.SendMessageParams) (*telego.Message, error) {
@@ -328,6 +330,15 @@ func (r *recYTSender) SendVideo(_ context.Context, p *telego.SendVideoParams) (*
 		return nil, r.VideoErr
 	}
 	return &telego.Message{MessageID: 1002, MessageThreadID: p.MessageThreadID}, nil
+}
+func (r *recYTSender) SendAudio(_ context.Context, p *telego.SendAudioParams) (*telego.Message, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.Audios = append(r.Audios, p)
+	if r.AudioErr != nil {
+		return nil, r.AudioErr
+	}
+	return &telego.Message{MessageID: 1008, MessageThreadID: p.MessageThreadID}, nil
 }
 func (r *recYTSender) SendAnimation(_ context.Context, p *telego.SendAnimationParams) (*telego.Message, error) {
 	r.mu.Lock()
