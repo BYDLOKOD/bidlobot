@@ -7,7 +7,7 @@ touches:
   - internal/storage/referral_repo.go
   - internal/storage/migrate.go
 written: 2026-08-16
-updated: 2026-08-16
+updated: 2026-12-29
 ---
 
 # Referral catalog

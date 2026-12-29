@@ -12,7 +12,8 @@ touches:
   - internal/storage/deferred_repo.go
   - Dockerfile
 written: 2026-08-16
-updated: 2026-12-23
+updated: 2026-12-29
+---
 
 # TikTok repost (video and photo slideshows)
 
@@ -204,7 +205,7 @@ back to yt-dlp, queue on failure).
 ## Privacy
 
 Needs BotFather **privacy OFF** (reads full message text to find the
-link) - the same gate as the YT sanitizer and the X post sidecar
+link) - the same gate as the YT sanitizer and the Instagram/X reposters
 ([50_telegram.md](50_telegram.md), [PRD.md](PRD.md)).
 
 ## Image requirements

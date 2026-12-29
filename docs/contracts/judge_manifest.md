@@ -13,7 +13,7 @@
 | Инструмент | Путь | SHA-256 |
 |---|---|---|
 | RDD Tracker / Validator | `/home/veschin/.gemini/config/skills/rdd/scripts/todo.py` | `ead0a7982c8b67c1fe8a7174fdfc7d0650e1c4c1d2d379e37d72773cffe3538d` |
-| LLM Docs Validator | `docs/llm/validate.sh` | `6034fd3faa40042ca8c6f1f14edcaa758c7d7510d140855057009b256a535974` |
+| LLM Docs Validator | `docs/llm/validate.sh` | `5065cc6ca2d97a6900cadb0122fb5ece40d0ab4e988181031d24d493d2483bbc` |
 
 ## Калибровка и гейты (exit 0 обязателен)
 
@@ -30,4 +30,4 @@
 
 - Существующие поведенческие тесты (`*_test.go`) являются контрактом поведения и не могут ослабляться или удаляться.
 - Каждый исправленный баг подтверждается новым регрессионным тестом, который **падает до фикса** и **проходит после фикса**.
-- Валидатор `todo.py` не модифицируется; `docs/llm/validate.sh` допускает только bugfix (`cd "$ROOT" || exit`), с фиксацией нового SHA-256 при обновлении.
+- Валидатор `todo.py` не модифицируется; `docs/llm/validate.sh` допускает только bugfix (`cd "$ROOT" || exit` и проверка закрывающего `---` frontmatter), с фиксацией нового SHA-256 при обновлении.

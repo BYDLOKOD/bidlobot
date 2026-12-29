@@ -18,5 +18,5 @@
 
 ## Wave 3 — CI/CD, Deployment, Docs Sync & Final Release
 
-- [ ] 09 Harden CI/CD, Docker, backup scripts and synchronize all docs -- `tasks/09-ci-deploy-docs-sync.md` -- G8 -> G9 -- `scenarios/07-ci-deploy-docs.feature` (bad paths: unpinned CI action, concurrent publish rollback, backup leaving bot stopped, stale/broken specs)
+- [x] 09 Harden CI/CD, Docker, backup scripts and synchronize all docs -- `tasks/09-ci-deploy-docs-sync.md` -- G8 -> G9 -- `scenarios/07-ci-deploy-docs.feature` (bad paths: unpinned CI action, concurrent publish rollback, backup leaving bot stopped, stale/broken specs)
 - [ ] 10 WAVE-EXIT Final RDD acceptance audit, merge to master and push origin -- `tasks/10-wave-exit-acceptance.md` -- G9 -> G10 -- `scenarios/01-rdd-foundation.feature` (bad paths: any failing gate, unmerged branch or dirty working tree blocks push)

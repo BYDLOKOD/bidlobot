@@ -2,13 +2,13 @@
 id: "09"
 title: "Harden CI/CD, Docker, backup scripts and synchronize all docs"
 priority: "P0"
-status: "pending"
+status: done
 depends_on: ["G8"]
 gate_out: "G9"
 tz: ["FR-17", "FR-18", "NFR-03", "NFR-04", "NFR-05"]
 scenarios: ["scenarios/07-ci-deploy-docs.feature"]
 contracts: ["docs/contracts/audit_findings.md", "docs/contracts/judge_manifest.md"]
-files: [".github/workflows/ci.yml", ".github/workflows/publish.yml", "Dockerfile", "deploy/backup.sh", "deploy/env.example", ".env.example", "docs/llm/validate.sh", "docs/llm/56_tiktok_repost.md", "docs/llm/70_deployment.md", "README.md", "CLAUDE.md"]
+files: [".github/workflows/ci.yml", ".github/workflows/publish.yml", "Dockerfile", "deploy/backup.sh", "deploy/env.example", ".env.example", "docs/contracts/judge_manifest.md", "docs/llm/validate.sh", "docs/llm/00_index.md", "docs/llm/25_games.md", "docs/llm/30_stats.md", "docs/llm/45_summarize.md", "docs/llm/50_telegram.md", "docs/llm/55_youtube_sanitizer.md", "docs/llm/56_tiktok_repost.md", "docs/llm/57_xpost.md", "docs/llm/58_referral.md", "docs/llm/59_reputation.md", "docs/llm/60_architecture.md", "docs/llm/61_instagram_repost.md", "docs/llm/65_admission.md", "docs/llm/66_birthdays.md", "docs/llm/70_deployment.md", "README.md", "CLAUDE.md"]
 verify: ["bash docs/llm/validate.sh", "shellcheck deploy/backup.sh docs/llm/validate.sh"]
 ---
 
@@ -29,4 +29,5 @@ Basis: FR-17, FR-18, NFR-03..NFR-05 (audit findings O1..O4).
 
 ## Verification evidence
 
-Pending
+
+- bash docs/llm/validate.sh && shellcheck deploy/backup.sh docs/llm/validate.sh && todo.py validate | 0 errors/0 warns/0 stale specs across 2 clean passes, shellcheck clean, backup.sh trap+rotation oracle PASS, 3 dead scripts purged, SHA-256 synced in judge_manifest.md, Step 8 ACCEPT | final WAVE-EXIT audit in Task 10

@@ -19,7 +19,7 @@ touches:
   - internal/bot/professions_store.go
   - internal/storage/migrate.go
 written: 2026-05-14
-updated: 2026-11-26
+updated: 2026-12-29
 ---
 
 # Telegram API Reference
@@ -47,9 +47,9 @@ optional: a missing value means the user hid it or never set it. The
 birthday job reads it daily and stores no date of birth. A 29 February
 birthday is greeted on 28 February in a non-leap year.
 
-The birthday greeting is the second sanctioned notifying output after
-the gracekick tag: it mentions the birthday member only, never a
-bystander. See [66_birthdays.md](66_birthdays.md).
+The birthday greeting is the sole sanctioned notifying output: it
+mentions the birthday member only, never a bystander. See
+[66_birthdays.md](66_birthdays.md).
 
 ## Anonymous admins
 
@@ -183,8 +183,8 @@ On `"not enough rights"` mid-operation: invalidate admin cache, re-check via `ge
 ## Group migration
 
 On `migrate_to_chat_id` in API response:
-1. Update DB records from old abs(chat_id) to new abs(chat_id) - stats, members, chats, warnings, monthstats, dailystats, referrals are rekeyed. Known gap: reputation/captcha/deferred/admission/gracekick/game leaderboards are NOT rekeyed ([60_architecture.md](60_architecture.md)).
-2. Retry original API call with new chat_id
+1. Snapshot cursors and additively migrate all chat-scoped bbolt buckets from old abs(chat_id) to new abs(chat_id) (stats, members, chats, monthstats, dailystats, birthday markers, referrals, reputation, captcha + index, deferred_jobs, game leaderboards/rounds, inactivity, professions, profession_stacks; clears stale tiktok_videos) ([60_architecture.md](60_architecture.md)).
+2. Retry original API call with new chat_id (dropping stale ReplyParameters on replay)
 3. Log migration
 4. Invalidate admin cache for old chat_id
 
@@ -192,10 +192,10 @@ On `migrate_to_chat_id` in API response:
 
 Signal: SIGTERM or SIGINT.
 
-1. Stop polling (no new getUpdates calls)
-2. Wait for in-flight handlers (timeout: 10 seconds)
-3. Flush stats buffer to DB
-4. Close DB connection
+1. Stop polling (`App.Stop()` sets `stopped`, stops `BotHandler`)
+2. Wait for in-flight handlers and tracked background loops (timeout: 10 seconds)
+3. Cancel pending battle timers, flush reaction-rep batches, stop and flush stats/monthstats buffers
+4. Stop health server, close rate limiter, close bbolt DB
 5. Exit
 
 Heavy media goroutines (TikTok/xpost/captcha welcome) are NOT tracked -

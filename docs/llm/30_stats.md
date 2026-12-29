@@ -10,7 +10,7 @@ touches:
   - internal/bot/routes.go
   - internal/shared/format.go
 written: 2026-05-14
-updated: 2026-10-27
+updated: 2026-12-29
 ---
 
 # Chat Statistics
@@ -106,10 +106,9 @@ Last seen: Today
   account is parsed by Telegram as a mention that *notifies* that user,
   so a leaderboard would ping everyone it lists every time anyone runs
   `/stats` - reading stats would mass-summon the chat. Inert text is
-  mandatory here; the sanctioned member-notifying outputs are the
-  gracekick public tag and the birthday greeting (both build their own
-  mention and never route through this path; the birthday greeting
-  mentions only the birthday member). Counting is always keyed by the
+  mandatory here; the only sanctioned member-notifying output is the
+  birthday greeting (which builds its own mention for the birthday
+  member only and never routes through this path). Counting is always keyed by the
   stable `user_id`, never by name, so distinct same-name members are
   separate rows (the legacy chat-export.org instead merged by name
   string - this is stricter). When there is **no handle** the display

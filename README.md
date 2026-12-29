@@ -12,7 +12,7 @@ embedded bbolt database, long-polling. Ships as a docker-compose stack
 | Mini-games | `/dice`, `/battle`, `/quiz`, `/poll`, `/8ball`, `/guess`, `/hangman`, `/duel`, `/trivia` - public, per-user cooldown |
 | Reputation | `/praise @user`, `/roast @user`, `/rep`, `/reptop` - durable per-chat balance; 👍/👎/🤡 reactions credit the message author and the report quotes + links the message |
 | Referral catalog | `/refs`, `/refreg`, `/refreport` (admin) - chat-scoped referral links |
-| YouTube sanitizer | strips `si=` share-tracking param (delete + attributed repost) |
+| YouTube sanitizer | strips `si=`/`is=` share-tracking params (entity-preserving copy-then-delete) |
 | TikTok repost | downloads TikTok video, reposts attributed, deletes original |
 | Instagram repost | downloads an Instagram reel/post video (via `yt-dlp`, optional `INSTAGRAM_PROXY`/`INSTAGRAM_COOKIES`), reposts attributed, deletes original |
 | X/Twitter repost | re-sends an X post as one message (text + native media + canonical link, via the FixTweet API), deletes original |
@@ -22,19 +22,21 @@ embedded bbolt database, long-polling. Ships as a docker-compose stack
 | Deferred retries | `/flush` - retry your failed TikTok / Instagram exports / summarize calls (48h window) |
 | Owner console | `/chats` in DM - list chats, revoke ("Отозвать") |
 
-Inline (`@bidlobot ...`) is a read-only launcher (stats/games/help)
-only. There is **no moderation surface** - the DM moderation console
-(`/warn /mute /ban /cleanup /import`) was removed in 2026-06.
+Inline (`@bidlobot ...`) provides the read-only launcher
+(stats/games/help) plus native member menus (`inactive` for chat admins,
+`professions` directory/stacks). There is **no moderation surface** -
+the DM moderation console (`/warn /mute /ban /cleanup /import`) was
+removed in 2026-06.
 
 Read-only members (react-only) are preserved: reactions count as
 activity.
 
 ## Architecture, deployment, manual verification
 
-The full reference lives in `docs/llm/`:
+The full reference lives in `docs/llm/` (and the RDD contract in root `TZ.md` / `00_index.md`):
 
 - `00_index.md` - table of contents.
-- `10_scope.md` - current scope, command surfaces, removed features, env.
+- `PRD.md` - product scope, command surfaces, removed features.
 - `45_summarize.md` - the OMP/Pi summarization provider + budget model.
 - `60_architecture.md` - layered composition, middleware order, bbolt
   schema, invariants, failure matrix.
@@ -87,7 +89,7 @@ on container loopbacks only (no host ports), bbolt in the
 ## Tests
 
 ```sh
-go test -race ./...     # 29 packages (23 with tests)
+go test -race ./...     # 23 active packages (21 with tests)
 ```
 
 Replay tests against recorded sessions in `internal/bot/replay_test.go`.
@@ -100,10 +102,10 @@ cmd/
 internal/
   bot/             routes, middleware (observers + sanitizer/reposters),
                    games, referral, reputation, captcha, summarize,
-                   deferred queue, inline, legacy dispatcher
-  domain/          membership / stats / monthstats / captcha / summarize /
-                   referral / reputation / cleanup / gracekick / moderation
-  games/           dice / battle / duel / guess / hangman / quiz ...
+                   deferred queue, inline member menus
+  domain/          membership / stats / monthstats / birthday / captcha /
+                   summarize / referral / reputation
+  games/           dice / battle / duel / guess / hangman / quiz
   shared/          admin cache, format, target resolve, telegram interface
   shared/ratelimit per-chat outgoing token bucket
   shared/retry     429+5xx retry policy

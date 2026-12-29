@@ -12,16 +12,12 @@
 # without the "PID 1 ignores signals" quirk.
 #
 # The single bidlobot binary ships in the runtime image; backups are a
-# host-side `cp` job (scripts/backup.sh) because bbolt holds an
+# host-side `cp` job (deploy/backup.sh) because bbolt holds an
 # exclusive flock while the bot is running.
 
 FROM golang:1.26-alpine AS build
 
 WORKDIR /src
-
-RUN apk add --no-cache git
-
-
 
 COPY go.mod go.sum ./
 RUN --mount=type=cache,target=/go/pkg/mod \
@@ -43,14 +39,14 @@ FROM debian:bookworm-slim AS runtime
 # anti-bot change (yt-dlp issue #17403). The same pin keeps the Instagram
 # extraction path - verify a live Instagram reel before deploy.
 ARG YT_DLP_VERSION=2026.10.26
-
+ARG YT_DLP_SHA256=767ba9dce7052aa196f8b12652f433d76de128ba168966fa84b6394d5e6c6795
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends bash ca-certificates curl ffmpeg tini tzdata unzip wget && \
     rm -rf /var/lib/apt/lists/* && \
     curl -fsSL "https://github.com/yt-dlp/yt-dlp/releases/download/${YT_DLP_VERSION}/yt-dlp_linux" \
         -o /tmp/yt-dlp && \
-    echo "767ba9dce7052aa196f8b12652f433d76de128ba168966fa84b6394d5e6c6795  /tmp/yt-dlp" | sha256sum -c - && \
+    echo "${YT_DLP_SHA256}  /tmp/yt-dlp" | sha256sum -c - && \
     install -m 0755 /tmp/yt-dlp /usr/local/bin/yt-dlp && \
     rm /tmp/yt-dlp && \
     export BUN_INSTALL=/opt/bun && \
@@ -62,7 +58,6 @@ RUN apt-get update && \
     groupadd --system --gid 65532 bidlobot && \
     useradd --system --uid 65532 --gid bidlobot --home-dir /var/lib/bidlobot --shell /usr/sbin/nologin bidlobot && \
     install -d -o bidlobot -g bidlobot -m 0750 /var/lib/bidlobot && \
-    install -d -o bidlobot -g bidlobot -m 0750 /var/lib/bidlobot/backups && \
     install -o bidlobot -g bidlobot -m 0640 /dev/null /var/lib/bidlobot/.keep
 
 COPY --from=build /out/bidlobot /usr/local/bin/bidlobot

@@ -10,7 +10,7 @@ touches:
   - cmd/bidlobot/
   - internal/text/messages.go
 written: 2026-10-27
-updated: 2026-10-27
+updated: 2026-12-29
 ---
 
 # Birthday Greetings
