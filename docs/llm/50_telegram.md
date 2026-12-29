@@ -57,27 +57,42 @@ ignored. Earlier content handlers have priority on mixed messages.
 
 The public oEmbed response supplies the track title. Spotify currently omits
 `author_name` there, so when the artist is missing the bot reads the public
-embed page's `__NEXT_DATA__` entity (`artists`) from the same allowlisted host
-(a title-only query could match an unrelated video). It then asks `yt-dlp` to
-search YouTube for `ytsearch1:<artist> - <title>` and extract the best audio to
-mp3 (`-f ba/b -x --audio-format mp3 --audio-quality 0`) via the shared
-3-attempt ladder (45s per attempt, independent deadlines). Spotify streams are
-DRM-protected, so no Spotify credentials or raw Spotify audio are used;
-`ffmpeg` in the image transcodes the result.
+embed page's `__NEXT_DATA__` entity (`artists`) from the same allowlisted host.
+A missing usable artist is rejected permanently: a title-only query could
+match an unrelated video. It then asks `yt-dlp` to search YouTube for
+`ytsearch1:<artist> - <title>` and extract the best audio to mp3
+(`-f ba/b -x --audio-format mp3 --audio-quality 0`) via the shared 3-attempt
+ladder (45s per attempt, independent deadlines). The result is an
+**unverified YouTube search match**, not a Spotify recording; Spotify streams
+are DRM-protected, so no Spotify credentials or raw Spotify audio are used,
+`ffmpeg` in the image transcodes the result, and the audio caption explicitly
+says `Аудио: поиск YouTube по метаданным Spotify (не запись Spotify)`.
 
 The audio is uploaded with `sendAudio` to the same chat/topic, with the same
 `👤 Name писал(а):` attribution caption as other reposts and `Title`/`Performer`
-from the metadata (capped at 64 characters). The original message is deleted
-only after a confirmed send (`MessageID > 0`) and reactions on the bot's
-audio are credited to the original sender. A single concurrency slot
-(`spSlot` = 1) bounds `yt-dlp`/`ffmpeg` work; overflow links and transient
-failures (oEmbed network/429/5xx, yt-dlp network/429/5xx, Telegram
-transport/429/5xx) are stored in the per-user deferred queue
+from the metadata (capped at 64 characters). Reactions on the bot's audio are
+credited to the original sender. The original is deleted only after a
+confirmed send (`MessageID > 0`) AND only when the bot reproduced the whole
+original: no photo or album item, caption not truncated/defused by the
+caption budget, and only plain `url` entities whose visible text already
+contains the URL (no hidden `text_link` targets, mentions or formatting
+entities). Otherwise the original is kept. A deferred `/flush` replay never
+deletes the original because the message could have been edited since the
+queued snapshot and the Bot API cannot verify its current contents.
+
+A single concurrency slot (`spSlot` = 1) bounds `yt-dlp`/`ffmpeg` work; its
+release is deferred so a panic cannot leak the slot. Overflow links and
+transient failures (oEmbed/embed network/429/5xx, yt-dlp network/429/5xx,
+Telegram transport/429/5xx) are stored in the per-user deferred queue
 (`DeferredSpotify`) and replayed by `/flush` (48h TTL) with the same
-sender/caption/topic payload. Permanent failures (oEmbed 4xx or empty title,
-yt-dlp "No results"/unavailable markers, files over 50 MiB, Telegram 4xx
-upload refusal) get one catalogue decline note and are never queued. A failed
-repost leaves the original untouched.
+sender/caption/topic payload. Permanent failures (oEmbed/embed 4xx, empty
+title, missing artist, empty yt-dlp search including exit 0 with no file,
+"unavailable" markers, files over 50 MiB, Telegram 4xx upload refusal) get
+one catalogue decline note, are never queued, and count as `отброшено` in the
+`/flush` summary. A failed repost leaves the original untouched. Both the
+live worker and the overflow queueing worker are tracked in `App.inFlight`,
+use the cancellable app worker context, and are drained on shutdown before
+storage closes.
 
 ## Birthdate
 

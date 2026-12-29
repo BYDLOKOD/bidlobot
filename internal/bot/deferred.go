@@ -131,14 +131,10 @@ func (a *App) flushDeferredJobs(userID int64, reportChatID int64, threadID int, 
 			if jErr := json.Unmarshal(job.Payload, &p); jErr != nil {
 				err = fmt.Errorf("%w: decode payload: %w", errDeferredPermanent, jErr)
 			} else {
-				select {
-				case spSlot <- struct{}{}:
-					err = trySpotifyExport(ctx, snd, a.log, a.repReactor,
+				err = withSpotifySlot(ctx, func() error {
+					return trySpotifyExport(ctx, snd, a.log, a.repReactor,
 						job.ChatID, job.MessageID, p.MessageThreadID, job.UserID, p.URL, p.Username, p.FirstName, p.Caption)
-					<-spSlot
-				case <-ctx.Done():
-					err = ctx.Err()
-				}
+				})
 			}
 		case storage.DeferredSummarize:
 			err = a.retrySummarize(ctx, job)
@@ -180,6 +176,19 @@ func (a *App) flushDeferredJobs(userID int64, reportChatID int64, threadID int, 
 		MessageThreadID: threadID,
 		Text:            text,
 	})
+}
+
+// withSpotifySlot runs fn under the single Spotify download slot and always
+// releases it, including when fn panics (the flush worker's recover must not
+// leave the slot occupied until restart).
+func withSpotifySlot(ctx context.Context, fn func() error) error {
+	select {
+	case spSlot <- struct{}{}:
+		defer func() { <-spSlot }()
+		return fn()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // retrySummarize re-runs a failed summarize request and edits the

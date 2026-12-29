@@ -57,12 +57,16 @@ Posting an `https://open.spotify.com/track/…` link in a supergroup makes the
 bot read the track's public Spotify metadata (oEmbed title plus the embed
 page's artist list), download the best matching audio as mp3 through `yt-dlp`
 + `ffmpeg`, and post it as an attributed Telegram audio message in the same
-topic. The original link is
-deleted only after a confirmed send. Permanent failures (missing track, no
-search match, over 50 MiB, 4xx refusal) get one decline note; transient
-failures are queued for `/flush`. Spotify streams are DRM-protected, so no
-Spotify credentials or raw Spotify audio are used — the audio comes from the
-same `yt-dlp` ladder as TikTok and Instagram.
+topic with an explicit note that the file is an unverified YouTube search
+match, not a Spotify recording. The original is deleted only after a
+confirmed send and only when the bot copied the whole original (plain text or
+URL-only, no photo, album, truncation, hidden link targets or formatting);
+otherwise it stays. Deferred `/flush` replays never delete the original.
+Permanent failures (missing track/artist, empty search, over 50 MiB, 4xx
+refusal) get one decline note and are counted as dropped; transient failures
+are queued for `/flush`. Spotify streams are DRM-protected, so no Spotify
+credentials or raw Spotify audio are used — the audio comes from the same
+`yt-dlp` ladder as TikTok and Instagram.
 
 ---
 

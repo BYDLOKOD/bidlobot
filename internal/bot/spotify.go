@@ -2,23 +2,29 @@ package bot
 
 // Spotify track repost. The shared pipeline lives in repost_common.go;
 // this file holds what is Spotify-specific: link detection, metadata lookup
-// (canonical track ID -> public Spotify oEmbed), the yt-dlp audio download
-// (YouTube search by artist/title, mp3 extraction), the audio upload tail
-// and the two entry points (live message, /flush retry).
+// (canonical track ID -> public Spotify oEmbed plus the embed page's artist
+// list), the yt-dlp audio download (an UNVERIFIED YouTube search result
+// matched by artist/title, not a Spotify recording; mp3 extraction), the
+// audio upload tail and the two entry points (live message, /flush retry).
 //
 // Spotify streams are DRM-protected, so no raw audio is fetched from
-// Spotify itself: only the public track metadata (title + artist) is read
-// from open.spotify.com's oEmbed endpoint over the SSRF-safe HTTP client.
-// The audio comes from the same yt-dlp + ffmpeg ladder the TikTok and
-// Instagram reposters use. Egress is direct and anonymous; no Spotify
-// credentials are stored or accepted.
+// Spotify itself: only public metadata is read from open.spotify.com over
+// the SSRF-safe HTTP client. The audio comes from the same yt-dlp + ffmpeg
+// ladder the TikTok and Instagram reposters use. Egress is direct and
+// anonymous; no Spotify credentials are stored or accepted. The audio
+// caption explicitly labels the source as a YouTube search result.
 //
 // Failures follow the repost contract: a permanent failure (missing
-// track, no search result, oversized file, 4xx upload refusal) gets one
-// public decline note and is never queued; a transient failure (network,
-// 429/5xx, timeout) is persisted in the per-user deferred queue for
-// /flush. The original message is deleted only after a confirmed audio
-// send.
+// track, no artist metadata, empty search result, oversized file, 4xx
+// upload refusal) gets one public decline note and is never queued; a
+// transient failure (network, 429/5xx, timeout) is persisted in the
+// per-user deferred queue for /flush.
+//
+// The original is deleted only after a confirmed audio send, and only when
+// the bot reproduced the whole original (no photo/album, no lost text or
+// link targets). A deferred replay never deletes the original because the
+// message may have been edited since the snapshot; the Bot API cannot
+// verify its current contents.
 
 import (
 	"bytes"
@@ -52,6 +58,9 @@ const (
 	// Telegram audio title/performer. Telegram itself caps title/performer
 	// at 64 characters; the search query gets the cleaned full strings.
 	spotifyMetaRunes = 120
+	// spotifyAudioNote makes the repost honest about the audio source: the
+	// file is a yt-dlp YouTube search match, not a Spotify recording.
+	spotifyAudioNote = "\n\n🎵 Аудио: поиск YouTube по метаданным Spotify (не запись Spotify)"
 )
 
 var (
@@ -65,14 +74,10 @@ type spotifyMeta struct {
 }
 
 func (m spotifyMeta) query() string {
-	switch {
-	case m.Artist == "":
-		return m.Title
-	case m.Title == "":
-		return m.Artist
-	default:
-		return m.Artist + " - " + m.Title
+	if m.Artist == "" || m.Title == "" {
+		return ""
 	}
+	return m.Artist + " - " + m.Title
 }
 
 // Only the ID is used. Never follow a URL supplied by a chat member: the
@@ -207,6 +212,11 @@ func fetchSpotifyMeta(ctx context.Context, client *http.Client, id string) (spot
 		}
 		artist = embed.Artist
 	}
+	if artist == "" {
+		// A title-only query can return a completely different song; refuse
+		// to guess rather than label the wrong audio with Spotify metadata.
+		return spotifyMeta{}, fmt.Errorf("%w: no artist metadata", errNoTrack)
+	}
 	return spotifyMeta{Title: title, Artist: artist}, nil
 }
 
@@ -279,8 +289,8 @@ func fetchSpotifyEmbed(ctx context.Context, client *http.Client, id string) (spo
 		}
 	}
 	artist := spotifyCleanText(strings.Join(names, ", "), spotifyMetaRunes)
-	if title == "" && artist == "" {
-		return spotifyMeta{}, fmt.Errorf("%w: empty embed metadata", errNoTrack)
+	if artist == "" {
+		return spotifyMeta{}, fmt.Errorf("%w: no artist in embed metadata", errNoTrack)
 	}
 	return spotifyMeta{Title: title, Artist: artist}, nil
 }
@@ -309,16 +319,18 @@ func spotifyPermanentMarker(output []byte) string {
 
 // downloadSpotifyAudio searches YouTube for the cleaned artist/title and
 // extracts the best audio track to mp3 through the shared yt-dlp retry
-// ladder. literalTarget keeps the ytsearch1: pseudo-URL intact instead of
-// letting ytDlpRetry prepend https://.
+// ladder. The result is an unverified search match, not a Spotify stream.
+// literalTarget keeps the ytsearch1: pseudo-URL intact instead of letting
+// ytDlpRetry prepend https://.
 func downloadSpotifyAudio(ctx context.Context, meta spotifyMeta, workDir string) (string, error) {
 	query := meta.query()
 	if query == "" {
-		return "", fmt.Errorf("%w: empty search query", errNoTrack)
+		return "", fmt.Errorf("%w: incomplete track metadata", errNoTrack)
 	}
 	return ytDlpRetry(ctx, "ytsearch1:"+query, workDir, ytDlpRun{
 		literalTarget: true,
 		args:          []string{"-f", "ba/b", "-x", "--audio-format", "mp3", "--audio-quality", "0"},
+		noFileErr:     fmt.Errorf("%w: empty search result", errNoTrack),
 		classify: func(output []byte) error {
 			if marker := spotifyPermanentMarker(output); marker != "" {
 				return fmt.Errorf("%w: %s", errNoTrack, marker)
@@ -344,15 +356,20 @@ func spotifyReposter(a *App) th.Handler {
 			}
 			trackURL := "https://open.spotify.com/track/" + id
 			snd := a.sanitizerSender()
+			workerCtx := a.workerContext()
 			select {
 			case spSlot <- struct{}{}:
+				a.inFlight.Add(1)
 				shared.Go(a.log, "spotify", func() {
+					defer a.inFlight.Done()
 					defer func() { <-spSlot }()
-					processSpotify(context.Background(), snd, a.log, a.deferredQ, a.repReactor, msg, trackURL, "")
+					processSpotify(workerCtx, snd, a.log, a.deferredQ, a.repReactor, msg, trackURL, "")
 				})
 			default:
+				a.inFlight.Add(1)
 				shared.Go(a.log, "spotify-defer", func() {
-					enqueueRepostOrFail(context.Background(), snd, a.log, a.deferredQ, msg,
+					defer a.inFlight.Done()
+					enqueueRepostOrFail(workerCtx, snd, a.log, a.deferredQ, msg,
 						storage.DeferredSpotify, trackURL)
 				})
 			}
@@ -361,12 +378,61 @@ func spotifyReposter(a *App) th.Handler {
 	}
 }
 
+// --- Caption and deletion safety -----------------------------------------
+
+// spotifyAudioCaption is the shared attribution caption plus the explicit
+// note that the audio is an unverified YouTube search result.
+func spotifyAudioCaption(username, firstName, rawCaption string) string {
+	return repostCaptionWithNote(username, firstName, rawCaption, spotifyAudioNote)
+}
+
+// spotifyCallEntitiesLossless reports whether every entity on the source
+// text/caption is reproduced by the plain-text audio caption. Only plain
+// url entities whose visible text already contains the URL survive; hidden
+// text_link targets, mentions and formatting entities do not, so the
+// original must be kept in those cases.
+func spotifyEntitiesLossless(text string, entities []telego.MessageEntity) bool {
+	for _, e := range entities {
+		if e.Type != "url" {
+			return false
+		}
+		offsets, err := resolveUTF16ToByte(text, []int{e.Offset, e.Offset + e.Length})
+		if err != nil {
+			return false
+		}
+		visible := text[offsets[e.Offset]:offsets[e.Offset+e.Length]]
+		if visible == "" || visible != e.URL {
+			return false
+		}
+	}
+	return true
+}
+
+// spotifyCanDeleteOriginal reports whether deleting msg after a successful
+// audio send cannot lose content the bot did not copy: photos, albums,
+// truncated/defused captions, and any hidden/link-bearing/text entities keep
+// the original alive.
+func spotifyCanDeleteOriginal(msg *telego.Message, username, firstName, rawCaption string) bool {
+	if msg == nil || msg.MediaGroupID != "" || len(msg.Photo) > 0 || hasAttachedMedia(msg) {
+		return false
+	}
+	if repostCaptionWouldLoseText(username, firstName, rawCaption, spotifyAudioNote) {
+		return false
+	}
+	text, entities := msg.Text, msg.Entities
+	if msg.Caption != "" {
+		text, entities = msg.Caption, msg.CaptionEntities
+	}
+	return spotifyEntitiesLossless(text, entities)
+}
+
 // --- Audio upload tail ----------------------------------------------------
 
 // repostAudioTail uploads a downloaded track attributed to the sender and,
-// on a confirmed send, deletes the original. Outcomes and ownership
-// bookkeeping match repostVideoTail: permanent = 4xx refusal or oversized
-// file (decline, no retry), transient = replayable (queue for /flush).
+// on a confirmed send, deletes the original only when deleteOriginal is
+// true. Outcomes and ownership bookkeeping match repostVideoTail: permanent
+// = 4xx refusal or oversized file (decline, no retry), transient = replayable
+// (queue for /flush).
 func repostAudioTail(
 	ctx context.Context,
 	snd youtubeMediaSender,
@@ -376,6 +442,7 @@ func repostAudioTail(
 	chatID int64,
 	msgID, threadID int,
 	audioPath, caption, title, performer, tag string,
+	deleteOriginal bool,
 ) (*telego.Message, repostOutcome, error) {
 	fi, err := os.Stat(audioPath)
 	if err != nil {
@@ -433,12 +500,17 @@ func repostAudioTail(
 		})
 	}
 
-	if delErr := snd.DeleteMessage(ctx, &telego.DeleteMessageParams{
-		ChatID:    telego.ChatID{ID: chatID},
-		MessageID: msgID,
-	}); delErr != nil {
-		log.Info(tag+": reposted but delete failed; original kept",
-			"chat_id", chatID, "message_id", msgID, "error", delErr)
+	if deleteOriginal {
+		if delErr := snd.DeleteMessage(ctx, &telego.DeleteMessageParams{
+			ChatID:    telego.ChatID{ID: chatID},
+			MessageID: msgID,
+		}); delErr != nil {
+			log.Info(tag+": reposted but delete failed; original kept",
+				"chat_id", chatID, "message_id", msgID, "error", delErr)
+		}
+	} else {
+		log.Info(tag+": original kept to preserve content the bot did not copy",
+			"chat_id", chatID, "message_id", msgID)
 	}
 
 	log.Info(tag+": reposted audio", "chat_id", chatID, "message_id", msgID)
@@ -467,15 +539,15 @@ func processSpotify(
 		return
 	}
 
-	workDir, err := os.MkdirTemp("", "bidlobot-spotify-")
-	if err != nil {
-		log.Error("spotify: creating temp dir", "chat_id", chatID, "error", err)
-		return
-	}
-	defer os.RemoveAll(workDir)
-
 	meta := spotifyMeta{}
 	if audioPath == "" {
+		workDir, err := os.MkdirTemp("", "bidlobot-spotify-")
+		if err != nil {
+			log.Error("spotify: creating temp dir, queuing", "chat_id", chatID, "error", err)
+			enqueueRepostOrFail(ctx, snd, log, queue, msg, storage.DeferredSpotify, trackURL)
+			return
+		}
+		defer os.RemoveAll(workDir)
 		meta, err = spotifyLookup(ctx, spotifyTrackID(trackURL))
 		if err != nil {
 			if errors.Is(err, errNoTrack) {
@@ -505,8 +577,10 @@ func processSpotify(
 	if rawCaption == "" {
 		rawCaption = msg.Text
 	}
+	caption := spotifyAudioCaption(msg.From.Username, msg.From.FirstName, rawCaption)
+	deleteOriginal := spotifyCanDeleteOriginal(msg, msg.From.Username, msg.From.FirstName, rawCaption)
 	_, out, tailErr := repostAudioTail(ctx, snd, log, owners, msg.From, chatID, msgID, threadID, audioPath,
-		repostCaption(msg.From.Username, msg.From.FirstName, rawCaption), meta.Title, meta.Artist, "spotify")
+		caption, meta.Title, meta.Artist, "spotify", deleteOriginal)
 	switch out {
 	case repostPermanent:
 		log.Warn("spotify: post rejected; leaving original intact", "chat_id", chatID, "error", tailErr)
@@ -517,10 +591,13 @@ func processSpotify(
 	}
 }
 
-// trySpotifyExport attempts the full metadata->download->upload->delete
-// cycle for a queued job. Returns nil on success (caller removes it from
-// the queue) and nil after a permanent failure (reported once, dropped);
-// only transient failures keep the job for the next /flush.
+// trySpotifyExport attempts the full metadata->download->upload cycle for
+// a queued job. Returns nil on success (caller removes it from the queue),
+// errDeferredPermanent after a permanent failure (decline sent once, job
+// dropped from the queue and counted as dropped), or a transient error that
+// keeps the job for the next /flush. The original message is never deleted
+// on replay: its contents may have been edited since the queued snapshot
+// and the Bot API cannot verify them.
 func trySpotifyExport(
 	ctx context.Context,
 	snd youtubeMediaSender,
@@ -546,7 +623,7 @@ func trySpotifyExport(
 		if errors.Is(err, errNoTrack) {
 			log.Info("spotify flush: track unavailable, dropping job", "chat_id", chatID, "url", url)
 			sendDecline(ctx, snd, log, chatID, msgID, threadID, publicPureFailure(), "spotify: decline note send failed")
-			return nil
+			return fmt.Errorf("%w: %w", errDeferredPermanent, err)
 		}
 		return fmt.Errorf("metadata: %w", err)
 	}
@@ -555,7 +632,7 @@ func trySpotifyExport(
 		if errors.Is(err, errNoTrack) {
 			log.Info("spotify flush: audio unavailable, dropping job", "chat_id", chatID, "url", url, "error", err)
 			sendDecline(ctx, snd, log, chatID, msgID, threadID, publicPureFailure(), "spotify: decline note send failed")
-			return nil
+			return fmt.Errorf("%w: %w", errDeferredPermanent, err)
 		}
 		return fmt.Errorf("download: %w", err)
 	}
@@ -563,12 +640,12 @@ func trySpotifyExport(
 
 	owner := &telego.User{ID: userID, Username: username, FirstName: firstName}
 	_, out, tailErr := repostAudioTail(ctx, snd, log, owners, owner, chatID, msgID, threadID, audioPath,
-		repostCaption(username, firstName, caption), meta.Title, meta.Artist, "spotify flush")
+		spotifyAudioCaption(username, firstName, caption), meta.Title, meta.Artist, "spotify flush", false)
 	if out == repostPermanent {
 		log.Info("spotify flush: permanently rejected, dropping job",
 			"chat_id", chatID, "url", url, "error", tailErr)
 		sendDecline(ctx, snd, log, chatID, msgID, threadID, publicPureFailure(), "spotify: decline note send failed")
-		return nil
+		return fmt.Errorf("%w: %w", errDeferredPermanent, tailErr)
 	}
 	if tailErr != nil {
 		return fmt.Errorf("send: %w", tailErr)

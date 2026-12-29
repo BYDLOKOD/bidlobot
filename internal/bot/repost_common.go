@@ -378,21 +378,49 @@ func truncateHTMLPlain(plain string, maxUTF16 int) string {
 // caption if any, defused against @mentions and capped at Telegram's 1024
 // UTF-16 caption limit without breaking HTML tags or entities.
 func repostCaption(username, firstName, rawCaption string) string {
+	return repostCaptionWithNote(username, firstName, rawCaption, "")
+}
+
+// repostCaptionWithNote is repostCaption with an optional trailing plain
+// note (escaped here). The note shares the 1024 UTF-16 budget with the
+// header and original caption.
+func repostCaptionWithNote(username, firstName, rawCaption, note string) string {
 	display := shared.UserDisplay(username, firstName)
 	header := strings.Replace(msgRepostHeader, "%s", display, 1)
+	escapedNote := html.EscapeString(note)
 	if rawCaption == "" {
-		return header
+		return header + escapedNote
 	}
-	rem := telegoCaptionLimit - utf16Len(header) - 1
+	rem := telegoCaptionLimit - utf16Len(header) - 1 - utf16Len(escapedNote)
 	if rem <= 0 {
-		return header
+		return header + escapedNote
 	}
 	defused := shared.DefuseMentions(rawCaption)
 	trimmed := truncateHTMLPlain(defused, rem)
 	if trimmed == "" {
-		return header
+		return header + escapedNote
 	}
-	return header + "\n" + html.EscapeString(trimmed)
+	return header + "\n" + html.EscapeString(trimmed) + escapedNote
+}
+
+// repostCaptionWouldLoseText reports whether repostCaptionWithNote would
+// truncate or alter rawCaption (defusing an @mention counts as altering:
+// the original text would no longer be reproduced verbatim).
+func repostCaptionWouldLoseText(username, firstName, rawCaption, note string) bool {
+	if rawCaption == "" {
+		return false
+	}
+	defused := shared.DefuseMentions(rawCaption)
+	if defused != rawCaption {
+		return true
+	}
+	display := shared.UserDisplay(username, firstName)
+	header := strings.Replace(msgRepostHeader, "%s", display, 1)
+	rem := telegoCaptionLimit - utf16Len(header) - 1 - utf16Len(html.EscapeString(note))
+	if rem <= 0 {
+		return true
+	}
+	return truncateHTMLPlain(defused, rem) != rawCaption
 }
 
 // limitedBuffer captures at most max bytes of subprocess output so a noisy
@@ -429,6 +457,9 @@ type ytDlpRun struct {
 	// literalTarget keeps rawURL verbatim instead of prepending https://,
 	// for yt-dlp pseudo-URLs such as ytsearch1:<query>.
 	literalTarget bool
+	// noFileErr is returned when yt-dlp exits 0 but writes no file (for
+	// example an empty ytsearch result). Nil keeps that outcome retryable.
+	noFileErr error
 }
 
 // ytDlpRetry runs yt-dlp up to downloadAttempts times, each attempt under
@@ -490,10 +521,24 @@ func ytDlpAttempt(ctx context.Context, dlURL, workDir string, run ytDlpRun) (str
 	cmd.Stderr = out
 
 	err := cmd.Run()
-	if err == nil {
-		return fileFromWorkDir(workDir)
-	}
 	output := out.buf.Bytes()
+	if err == nil {
+		path, findErr := fileFromWorkDir(workDir)
+		if findErr == nil {
+			return path, nil
+		}
+		// A successful exit with no file (e.g. an empty search playlist)
+		// must still pass through the permanent-error classifier.
+		if run.classify != nil {
+			if cerr := run.classify(output); cerr != nil {
+				return "", cerr
+			}
+		}
+		if run.noFileErr != nil {
+			return "", run.noFileErr
+		}
+		return "", findErr
+	}
 	if run.classify != nil {
 		if cerr := run.classify(output); cerr != nil {
 			return "", cerr

@@ -3,15 +3,23 @@
 ## Spotify track links (2026-12-29)
 
 - Reworked [Spotify links](50_telegram.md#spotify-track-links) into a real
-  repost pipeline: public oEmbed title + embed-page artist list +
-  `yt-dlp`/`ffmpeg` audio download (mp3) + attributed `sendAudio` + original
-  deletion after a confirmed send, with `spSlot` (1), deferred `/flush`
-  retries and the same decline/permanent rules as TikTok/Instagram.
+  repost pipeline: public oEmbed title + embed-page artist list (artist
+  required) + `yt-dlp`/`ffmpeg` audio download (mp3) + attributed `sendAudio`
+  with explicit unverified-YouTube-source note, with `spSlot` (1), deferred
+  `/flush` retries, and the same decline/permanent rules as TikTok/Instagram.
+- Original deletion is conservative: photos, albums, truncated/defused
+  captions, non-url entities and hidden link targets keep the original;
+  deferred `/flush` replays never delete the original (edited contents cannot
+  be verified). Permanent `/flush` failures return `errDeferredPermanent` so
+  the report counts them as dropped.
 - Removed the temporary group audio library (`SpotifyRepo`, `spotify_tracks`
   bucket, admin caption indexing and `copyMessage` path).
+- Spotify live/overflow workers are tracked in `App.inFlight`, use the
+  cancellable worker context, and drain before storage closes; temp dir
+  failures queue or decline; `spSlot` release is deferred (panic-safe).
 - Spotify streams are DRM-protected: no Spotify credentials or raw Spotify
-  audio; audio comes from the `yt-dlp` YouTube search ladder. Live download +
-  upload still needs deployment confirmation. No deployment.
+  audio; audio is an unverified `yt-dlp` YouTube search ladder result. Live
+  download + upload still needs deployment confirmation. No deployment.
 
 ## Repost attribution fixes (2026-12-23)
 

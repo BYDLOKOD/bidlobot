@@ -153,9 +153,12 @@ Side-effect axes:
   `recover` so a panic there cannot kill the process; the body builds its
   own `context.Background()` because the update loop is sequential and a
   synchronous multi-hundred-KB upload would stall every member's update.
-  These are deliberately NOT in `App.inFlight` (best-effort; shutdown may
-  lose one). Summarize and `/flush` workers ARE tracked so shutdown drains
-  them cleanly inside `ShutdownTimeout`.
+  TikTok/Instagram/xpost/captcha are deliberately NOT in `App.inFlight`
+  (best-effort; shutdown may lose one). Spotify's live and overflow-queue
+  workers ARE tracked in `App.inFlight` and use the cancellable
+  `App.workerContext()` (canceled by `App.Stop()` and by `Run` ctx), so
+  shutdown cancels outstanding downloads and drains pending queue writes
+  before storage closes. Summarize and `/flush` workers ARE tracked too.
 - Callbacks are routed by disjoint prefix predicates (`g1:` quiz/trivia,
   `ina:` inactivity menu, `pro:` professions menu, `cap:` captcha,
   `rf:` referrals, `oc:` owner chats); there is no legacy catch-all
@@ -214,7 +217,10 @@ tiktok_videos).
    actions through inline (inline posts publicly).
 4. **Content middlewares are repost-then-delete (YT, TikTok, Instagram,
    xpost, Spotify)**, never delete-first. A failed repost (or unconfirmed
-   `MessageID <= 0`) leaves the original intact.
+   `MessageID <= 0`) leaves the original intact. Spotify also keeps the
+   original whenever it did not copy the whole message (photo/album,
+   truncated/defused caption, non-URL entities/hidden link targets) and
+   never deletes on deferred `/flush` replay (contents cannot be verified).
 5. **No third-party pings.** No user-triggered command emits
    `@handle` / `tg://user?id=` / `text_mention` for a third party;
    attribution headers render inert display names, and quoted message
@@ -227,15 +233,16 @@ tiktok_videos).
 7. **Cooldown is self-evicting.** Per-(user,command) gate sweeps
    entries older than 10m every 5m - bounded memory.
 8. **Workers respect app context.** Deferred GC, captcha sweep, birthday
-   check, `/flush` workers, and summarize take bounded contexts / `inFlight`;
-   `App.Stop()` waits `inFlight` up to `ShutdownTimeout` (10s), cancels
-   pending battle timers, flushes reaction-rep batches and stats/monthstats
-   buffers, and closes the health server before `main` closes bbolt.
-9. **Heavy sends never block the loop.** Fire-and-forget
-   `context.Background()` goroutines for media uploads/downloads, always
-   launched through `shared.Go` behind bounded concurrency slots
-   (`ttSlot`=2, `igSlot`=1, `spSlot`=1, `xpostSlot`=1) and SSRF-hardened
-   HTTP clients.
+   check, `/flush` workers, summarize, and Spotify live/overflow workers take
+   bounded/cancellable contexts and `inFlight`; `App.Stop()` cancels
+   `workerContext()` then waits `inFlight` up to `ShutdownTimeout` (10s),
+   cancels pending battle timers, flushes reaction-rep batches and
+   stats/monthstats buffers, and closes the health server before `main`
+   closes bbolt.
+9. **Heavy sends never block the loop.** Media workers run through
+   `shared.Go` behind bounded concurrency slots (`ttSlot`=2, `igSlot`=1,
+   `spSlot`=1, `xpostSlot`=1) and SSRF-hardened HTTP clients. `spSlot` is
+   released via `defer` (including panics) both live and on deferred replay.
 10. **Privacy + admin guard inputs.** Without `setprivacy: disabled`
     the sanitizer/reposters/summarize recorder never see message
     content; startup logs report `can_read_all`.
@@ -281,10 +288,12 @@ captcha), `message_reaction` (membership + battle + reputation report),
 | Instagram login-walled or rate-limited answer | `instagram_repost.go` | retryable: the full ladder, then the deferred queue (`/flush` retries with the same proxy/cookies) |
 | Instagram 4xx send rejection (too large, forbidden) | `instagram_repost.go` | public decline note; original kept; never queued |
 | Instagram transient send failure (transport, 429, 5xx) | `instagram_repost.go` | enqueue to the deferred queue; `/flush` replays it |
-| Spotify metadata/audio unavailable | `spotify.go` | oEmbed/embed 4xx, empty title/embed metadata or yt-dlp "No results"/unavailable markers -> catalogue decline, never queued |
+| Spotify metadata/audio unavailable | `spotify.go` | oEmbed/embed 4xx, empty title, missing artist, yt-dlp "No results"/unavailable markers, or exit 0 with no file (empty search) -> catalogue decline, never queued |
 | Spotify metadata/download transient failure | `spotify.go` | oEmbed/embed network/429/5xx/missing metadata or yt-dlp transport failure -> deferred queue (`spotify`), `/flush` retries metadata+download+upload |
 | Spotify audio over 50 MiB or 4xx send refusal | `spotify.go` | catalogue decline, original kept, never queued |
-| Spotify transient send failure (transport, 429, 5xx) | `spotify.go` | deferred queue; `/flush` replays the whole download->upload->delete cycle |
+| Spotify transient send failure (transport, 429, 5xx) | `spotify.go` | deferred queue; `/flush` replays download+upload and keeps the original (contents unverifiable) |
+| Spotify original not fully copied / deferred replay | `spotify.go` | photo, album, truncation/defusing, non-url entities or hidden link targets keep the original; deferred replay never deletes |
+| Spotify temp dir failure / slot panic / shutdown | `spotify.go`, `deferred.go`, `app.go` | temp dir failure queues or declines; `withSpotifySlot` defers release; live+queue workers tracked, canceled on Stop and drained before DB close |
 | xpost any failure | `xpost.go` | decline note; original kept (never deleted) |
 | YT sanitizer copy fail (any part) | `youtube_sanitizer.go` | original left intact; partial long-caption posts rolled back |
 | summarize provider fail | `summarize.go` | enqueue to deferred queue; placeholder stays |
@@ -315,10 +324,11 @@ while a permanent outcome - over-limit slideshow, over-cap
 slide/soundtrack, 4xx upload - is reported once and dropped), instagram
 -> `tryInstagramExport` (same cycle through the shared tail; a post that
 carries no video, or an upload Telegram refuses with a 4xx, is
-reported once and dropped), spotify -> `trySpotifyExport` (oEmbed
-metadata -> yt-dlp audio -> `sendAudio` -> delete; a missing track, no
-search result, oversized file or 4xx refusal is reported once and
-dropped), summarize -> `retrySummarize` (re-runs
+reported once and dropped), spotify -> `trySpotifyExport` (oEmbed/embed
+metadata -> yt-dlp audio -> `sendAudio`, original never deleted on replay;
+a missing track/artist, empty search result, oversized file or 4xx refusal
+is reported once, returned as `errDeferredPermanent` so it is counted as
+dropped, and removed from the queue), summarize -> `retrySummarize` (re-runs
 `Summarize`, edits the placeholder with 25s timeout). Success ->
 `Delete(key)`. Storage: `deferred_jobs`, key `dj:<zero-padded
 UnixNano>` (lexicographic FIFO), JSON `DeferredJob{user_id, type,
