@@ -2,7 +2,7 @@
 id: "12"
 title: "WAVE-EXIT Wave 4 TikTok reliability acceptance, merge to master and verification"
 priority: "P0"
-status: pending
+status: done
 depends_on: ["G11"]
 gate_out: "G12"
 tz: ["FR-09", "NFR-01", "NFR-02", "NFR-03", "NFR-04"]
@@ -29,4 +29,7 @@ Basis: FR-09, NFR-01..NFR-04 (Wave 4 acceptance gate after Task 11).
 
 ## Verification evidence
 
+
 - Pending
+- gofmt + go vet + go test -p 1 -race -count=1 ./... + go build + docs/llm/validate.sh + todo.py validate/audit-links | 100% PASS across 2 distinct clean passes and Step 8 ACCEPT | live k3s cluster unreachable from this host
+

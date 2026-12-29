@@ -24,4 +24,4 @@
 ## Wave 4 — Post-Deploy TikTok Reliability Claim
 
 - [x] 11 Fix TikTok comment shortlink resolution, Happy Eyeballs dialer, timeouts and tikwm retries -- `tasks/11-tiktok-comment-video-reliability.md` -- G10 -> G11 -- `scenarios/08-tiktok-reliability.feature` (bad paths: SNI EOF on www.tiktok.com drops comment Location, 30s Client.Timeout kills 50MiB video stream, tikwm -1/429/5xx has 0 retries, sequential dial breaks Happy Eyeballs, shared 90s comment timeout starves video post)
-- [ ] 12 WAVE-EXIT Wave 4 TikTok reliability acceptance, merge to master and verification -- `tasks/12-wave-exit-tiktok-reliability.md` -- G11 -> G12 -- `scenarios/08-tiktok-reliability.feature` (bad paths: any failing race test, vet/fmt issue or docs/tracker mismatch blocks merge)
+- [x] 12 WAVE-EXIT Wave 4 TikTok reliability acceptance, merge to master and verification -- `tasks/12-wave-exit-tiktok-reliability.md` -- G11 -> G12 -- `scenarios/08-tiktok-reliability.feature` (bad paths: any failing race test, vet/fmt issue or docs/tracker mismatch blocks merge)
