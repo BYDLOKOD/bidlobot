@@ -378,21 +378,29 @@ func truncateHTMLPlain(plain string, maxUTF16 int) string {
 // caption if any, defused against @mentions and capped at Telegram's 1024
 // UTF-16 caption limit without breaking HTML tags or entities.
 func repostCaption(username, firstName, rawCaption string) string {
+	return repostCaptionWithNote(username, firstName, rawCaption, "")
+}
+
+// repostCaptionWithNote is repostCaption with an optional trailing plain
+// note (escaped here). The note shares the 1024 UTF-16 budget with the
+// header and original caption.
+func repostCaptionWithNote(username, firstName, rawCaption, note string) string {
 	display := shared.UserDisplay(username, firstName)
 	header := strings.Replace(msgRepostHeader, "%s", display, 1)
+	escapedNote := html.EscapeString(note)
 	if rawCaption == "" {
-		return header
+		return header + escapedNote
 	}
-	rem := telegoCaptionLimit - utf16Len(header) - 1
+	rem := telegoCaptionLimit - utf16Len(header) - 1 - utf16Len(escapedNote)
 	if rem <= 0 {
-		return header
+		return header + escapedNote
 	}
 	defused := shared.DefuseMentions(rawCaption)
 	trimmed := truncateHTMLPlain(defused, rem)
 	if trimmed == "" {
-		return header
+		return header + escapedNote
 	}
-	return header + "\n" + html.EscapeString(trimmed)
+	return header + "\n" + html.EscapeString(trimmed) + escapedNote
 }
 
 // limitedBuffer captures at most max bytes of subprocess output so a noisy
@@ -426,14 +434,23 @@ var ytDlpBinary = "yt-dlp"
 type ytDlpRun struct {
 	args     []string
 	classify func(output []byte) error
+	// literalTarget keeps rawURL verbatim instead of prepending https://,
+	// for yt-dlp pseudo-URLs such as ytsearch1:<query>.
+	literalTarget bool
+	// noFileErr is returned when yt-dlp exits 0 but writes no file (for
+	// example an empty ytsearch result). Nil keeps that outcome retryable.
+	noFileErr error
 }
 
 // ytDlpRetry runs yt-dlp up to downloadAttempts times, each attempt under
 // its own deadline, cleaning partial download artifacts between failed
-// attempts. A permanent "no video" answer (errNoVideo) or context
-// cancellation stops the ladder.
+// attempts. A permanent "no video" / "no track" answer (errNoVideo,
+// errNoTrack) or context cancellation stops the ladder.
 func ytDlpRetry(ctx context.Context, rawURL, workDir string, run ytDlpRun) (string, error) {
-	dlURL := ensureScheme(rawURL)
+	dlURL := rawURL
+	if !run.literalTarget {
+		dlURL = ensureScheme(rawURL)
+	}
 
 	var lastErr error
 	for attempt := 1; attempt <= downloadAttempts; attempt++ {
@@ -445,7 +462,7 @@ func ytDlpRetry(ctx context.Context, rawURL, workDir string, run ytDlpRun) (stri
 			return path, nil
 		}
 		cleanAttemptArtifacts(workDir)
-		if errors.Is(err, errNoVideo) {
+		if errors.Is(err, errNoVideo) || errors.Is(err, errNoTrack) {
 			return "", err
 		}
 		lastErr = fmt.Errorf("yt-dlp attempt %d: %w", attempt, err)
@@ -484,10 +501,24 @@ func ytDlpAttempt(ctx context.Context, dlURL, workDir string, run ytDlpRun) (str
 	cmd.Stderr = out
 
 	err := cmd.Run()
-	if err == nil {
-		return fileFromWorkDir(workDir)
-	}
 	output := out.buf.Bytes()
+	if err == nil {
+		path, findErr := fileFromWorkDir(workDir)
+		if findErr == nil {
+			return path, nil
+		}
+		// A successful exit with no file (e.g. an empty search playlist)
+		// must still pass through the permanent-error classifier.
+		if run.classify != nil {
+			if cerr := run.classify(output); cerr != nil {
+				return "", cerr
+			}
+		}
+		if run.noFileErr != nil {
+			return "", run.noFileErr
+		}
+		return "", findErr
+	}
 	if run.classify != nil {
 		if cerr := run.classify(output); cerr != nil {
 			return "", cerr

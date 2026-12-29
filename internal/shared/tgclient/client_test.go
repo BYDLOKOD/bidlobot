@@ -505,6 +505,36 @@ func TestSendVideoRewindsBodyOnTransportRetry(t *testing.T) {
 	}
 }
 
+// TestSendAudioRewindsBodyOnTransportRetry pins the same rewind contract
+// for audio uploads: a retried sendAudio must carry both the audio bytes
+// and the optional thumbnail again.
+func TestSendAudioRewindsBodyOnTransportRetry(t *testing.T) {
+	dir := t.TempDir()
+	audioPayload := bytes.Repeat([]byte("audio-bytes-"), 256)
+	thumbPayload := bytes.Repeat([]byte("thumb-bytes-"), 32)
+
+	caller := &readingTransportCaller{}
+	c := newClientWithCaller(t, caller)
+
+	if _, err := c.SendAudio(context.Background(), &telego.SendAudioParams{
+		ChatID:    telego.ChatID{ID: -100},
+		Audio:     telego.InputFile{File: tempFile(t, dir, "audio-*.mp3", audioPayload)},
+		Thumbnail: &telego.InputFile{File: tempFile(t, dir, "thumb-*.jpg", thumbPayload)},
+	}); err != nil {
+		t.Fatalf("retried send must succeed, got %v", err)
+	}
+
+	bodies := caller.uploads()
+	if len(bodies) != mediaMaxTransportAttempts {
+		t.Fatalf("attempts = %d, want %d", len(bodies), mediaMaxTransportAttempts)
+	}
+	for _, payload := range [][]byte{audioPayload, thumbPayload} {
+		if !bytes.Contains(bodies[1], payload) {
+			t.Errorf("retried attempt uploaded %d bytes without payload %q", len(bodies[1]), payload[:12])
+		}
+	}
+}
+
 // TestSendMediaGroupRewindsBodiesOnTransportRetry covers the album path
 // the X-post reposter uses: every item body must be rewound, not just
 // the first.

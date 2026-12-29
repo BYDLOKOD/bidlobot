@@ -56,6 +56,8 @@ devlog (immutable history). Run `./validate.sh` after any edit.
 - [devlog/16_birthday_greetings.md](devlog/16_birthday_greetings.md) - 2026-10-27: daily birthday greeting from the Telegram profile; marker bucket, service tests, privacy guard, docs.
 - [devlog/17_rep_reaction_quote.md](devlog/17_rep_reaction_quote.md) - 2026-11-17: the reaction rep report quotes the reacted message and makes the quote its `t.me/c/` permalink; quotes for bot reposts, length-budget splitting, mention defusing.
 
+- [devlog/18_spotify.md](devlog/18_spotify.md) - 2026-12-29, Spotify track links: oEmbed metadata + yt-dlp audio repost with attribution and `/flush` retries.
+
 ## Removed surfaces (code deleted; docs deleted with them)
 
 - `35_history_import.md` - DM `/import` of a Telegram Desktop export. Removed with the DM console (caa8f55, 2026-06). `internal/histimport` was later cut entirely (197d98a).

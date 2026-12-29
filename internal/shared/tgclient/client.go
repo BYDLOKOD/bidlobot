@@ -391,6 +391,33 @@ func (c *Client) SendPhoto(ctx context.Context, params *telego.SendPhotoParams) 
 	return msg, err
 }
 
+// SendAudio wraps telego.Bot.SendAudio. See SendPhoto for the
+// rate-budget rationale.
+func (c *Client) SendAudio(ctx context.Context, params *telego.SendAudioParams) (*telego.Message, error) {
+	if params == nil {
+		return nil, errors.New("tgclient: nil params")
+	}
+	var msg *telego.Message
+	err := c.runWritePolicy(ctx, c.mediaPolicy, params.ChatID.ID, "sendAudio",
+		func(ctx context.Context) error {
+			if err := rewindUploadFiles(params.Audio, params.Thumbnail); err != nil {
+				return err
+			}
+			m, e := c.bot.SendAudio(ctx, params)
+			if e != nil {
+				return e
+			}
+			msg = m
+			return nil
+		},
+		func(newSigned int64) {
+			params.ChatID = telego.ChatID{ID: newSigned}
+			params.ReplyParameters = nil
+		},
+	)
+	return msg, err
+}
+
 // SendVideo wraps telego.Bot.SendVideo. See SendPhoto for the
 // rate-budget rationale.
 func (c *Client) SendVideo(ctx context.Context, params *telego.SendVideoParams) (*telego.Message, error) {

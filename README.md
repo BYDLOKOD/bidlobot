@@ -24,9 +24,10 @@ Telegram bot for IT-community supergroups: single Go binary, embedded `bbolt` da
 | **YouTube** | Strips `si=` and `is=` share-tracking params (entity-preserving copy-then-delete; leaves `code`/`pre` spans untouched) | Passive in supergroup |
 | **TikTok** | Video repost (`tikwm` → `yt-dlp`), photo slideshows with original audio, and comment quoting; bounded `ttSlot` concurrency and `/flush` retries | Passive in supergroup |
 | **Instagram** | Reel/post video repost via `yt-dlp` (optional `INSTAGRAM_PROXY` / `INSTAGRAM_COOKIES`), bounded `igSlot` concurrency, and `/flush` retries | Passive in supergroup |
+| **Spotify** | Track link repost: public oEmbed metadata + `yt-dlp`/`ffmpeg` audio download (mp3), attributed audio upload, bounded `spSlot` concurrency, and `/flush` retries ([details](docs/llm/50_telegram.md#spotify-track-links)) | Passive in supergroup |
 | **X / Twitter** | Single-message repost (text + photos/videos + canonical link) via FixTweet API with Russian auto-translation for non-ru/en posts | Passive in supergroup |
 | **Summarization** | `/summarize [N] [questions]` (alias `/итог`) — RAM-window digest via `omp` (DeepSeek V4 Flash) with estimated cost footer | Supergroup admins |
-| **Deferred retries** | `/flush` — replay your failed TikTok / Instagram exports and `/summarize` calls (48h TTL) | Everyone in supergroup |
+| **Deferred retries** | `/flush` — replay your failed TikTok / Instagram / Spotify exports and `/summarize` calls (48h TTL) | Everyone in supergroup |
 | **Inline menus** | `@bidlobot ...` — read-only games/stats launcher + native `inactive` (chat admins) and `professions` (directory & tech stacks) menus | Inline |
 | **Admission & greetings** | Owner-only installation gate (`BOT_OWNER_ID`, unauthorized adds trigger `LeaveChat`), opt-in math captcha (`CAPTCHA_ENABLED`), and birthday greetings (`BIRTHDAY_ENABLED`) | System / owner (`/chats` in DM) |
 
@@ -42,22 +43,37 @@ flowchart LR
 
     APP --> OBS["Observers (membership -> stats -> rep-index -> professions -> summarize)"]
     OBS --> CLAIM["contentClaimMiddleware"]
-    CLAIM --> MEDIA["YouTube -> TikTok -> Instagram -> XPost"]
+    CLAIM --> MEDIA["YouTube -> TikTok -> Instagram -> XPost -> Spotify"]
     MEDIA --> ROUTES["Games & Commands (gateMsg cooldown)"]
     ROUTES --> DB[("bbolt (/var/lib/bidlobot/bidlobot.db)")]
     OBS --> DB
 ```
 
-- **Repost-then-delete:** originals are deleted only after a confirmed Telegram send (`MessageID > 0`); any failure leaves the original intact.
+- **Repost-then-delete:** originals are deleted only after a confirmed Telegram send (`MessageID > 0`); any failure leaves the original intact. Spotify is add-only and never deletes the original (edits during upload cannot be verified).
 - **SSRF & subprocess hardening:** outbound media HTTP clients block loopback/private/link-local/CGNAT IPs in `DialContext` and validate HTTPS/allowlists on every redirect hop; `omp`, `yt-dlp`, and `ffprobe` run in isolated process groups (`Setpgid`) with hard timeouts and stripped secrets.
 - **Forum topics:** reposts, declines, `/summarize`, `/flush`, and cooldown notices preserve `MessageThreadID`.
+
+Posting an `https://open.spotify.com/track/…` link in a supergroup makes the
+bot read the track's public Spotify metadata (oEmbed title plus the embed
+page's artist list), download the best matching audio as mp3 through `yt-dlp`
++ `ffmpeg`, and post it as an attributed Telegram audio message in the same
+topic with an explicit note that the file is an unverified YouTube search
+match, not a Spotify recording. The original message is never deleted (live
+or `/flush` replay) because the user may edit it while the upload is pending
+and the Bot API cannot verify its current contents; this also keeps photos,
+albums, hidden link targets and formatting intact. Permanent failures
+(missing track/artist, empty search, over 50 MiB, 4xx refusal) get one
+decline note and are counted as dropped; transient failures are queued for
+`/flush`. Spotify streams are DRM-protected, so no Spotify credentials or raw
+Spotify audio are used — the audio comes from the same `yt-dlp` ladder as
+TikTok and Instagram.
 
 ---
 
 ## Quick Start
 
 > [!IMPORTANT]
-> Content pipelines (YouTube, TikTok, Instagram, X, `/summarize`) require full message visibility. In `@BotFather`, run `/setprivacy` → **Disable**, then **remove and re-add the bot** to every chat (Telegram caches privacy mode at join time).
+> Content pipelines (YouTube, TikTok, Instagram, X, Spotify, `/summarize`) require full message visibility. In `@BotFather`, run `/setprivacy` → **Disable**, then **remove and re-add the bot** to every chat (Telegram caches privacy mode at join time).
 
 > [!WARNING]
 > Telegram allows only one active `getUpdates` poller per bot token. Stop any production instance before running locally with the same `TG_BOT_TOKEN`.

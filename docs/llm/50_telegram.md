@@ -12,6 +12,9 @@ touches:
   - internal/bot/captcha.go
   - internal/domain/birthday/
   - internal/bot/routes.go
+  - internal/bot/spotify.go
+  - internal/bot/repost_common.go
+  - internal/bot/deferred.go
   - internal/bot/inline.go
   - internal/bot/inactivity.go
   - internal/bot/professions.go
@@ -38,6 +41,59 @@ See also: [PRD.md](PRD.md), [30_stats.md](30_stats.md), [60_architecture.md](60_
 | `channel` | Ignored |
 
 Groups auto-migrate to supergroup at ~200 members, public username, or persistent history. Migration changes chat_id - handle `migrate_to_chat_id` error.
+
+## Spotify track links
+
+The same supergroup sender check, content claim and repost-then-delete
+contract as TikTok and Instagram applies. A member can post an
+`open.spotify.com/track/<id>` URL in text, a photo caption or a Telegram text
+link. The bot accepts 22 case-sensitive alphanumeric characters, an optional
+`intl-xx/` prefix and share parameters. It never follows the URL supplied by
+the member; it builds a canonical `https://open.spotify.com/oembed?url=...`
+request from the validated ID over the SSRF-safe client (HTTPS only, public
+unicast dials, `open.spotify.com` allowlist). Audio messages, voice messages,
+attached documents/videos, paid posts, bots and anonymous/channel senders are
+ignored. Earlier content handlers have priority on mixed messages.
+
+The public oEmbed response supplies the track title. Spotify currently omits
+`author_name` there, so when the artist is missing the bot reads the public
+embed page's `__NEXT_DATA__` entity (`artists`) from the same allowlisted host.
+A missing usable artist is rejected permanently: a title-only query could
+match an unrelated video. It then asks `yt-dlp` to search YouTube for
+`ytsearch1:<artist> - <title>` and extract the best audio to mp3
+(`-f ba/b -x --audio-format mp3 --audio-quality 0`) via the shared 3-attempt
+ladder (45s per attempt, independent deadlines). The result is an
+**unverified YouTube search match**, not a Spotify recording; Spotify streams
+are DRM-protected, so no Spotify credentials or raw Spotify audio are used,
+`ffmpeg` in the image transcodes the result, and the audio caption explicitly
+says `Аудио: поиск YouTube по метаданным Spotify (не запись Spotify)`.
+
+The audio is uploaded with `sendAudio` to the same chat/topic, with the same
+`👤 Name писал(а):` attribution caption as other reposts and `Title`/`Performer`
+from the metadata (capped at 64 characters). Reactions on the bot's audio are
+credited to the original sender. The original message is NEVER deleted,
+neither live nor on deferred replay: the user can edit the message while the
+download/upload is pending, and the Bot API cannot read the current message
+back to verify its contents; deleting by ID could destroy the edited text
+while posting the old track. This also preserves photos, albums, truncated
+captions, hidden link targets and formatting the audio caption does not copy.
+
+A single concurrency slot (`spSlot` = 1) bounds `yt-dlp`/`ffmpeg` work; its
+release is deferred so a panic cannot leak the slot. Overflow links and
+transient failures (oEmbed/embed network/429/5xx, yt-dlp network/429/5xx,
+Telegram transport/429/5xx) are stored in the per-user deferred queue
+(`DeferredSpotify`) and replayed by `/flush` (48h TTL) with the same
+sender/caption/topic payload. Permanent failures (oEmbed/embed 4xx, empty
+title, missing artist, empty yt-dlp search including exit 0 with no file,
+"unavailable" markers, files over 50 MiB, Telegram 4xx upload refusal) get
+one catalogue decline note, are never queued, and count as `отброшено` in the
+`/flush` summary. A failed repost leaves the original untouched. Both the
+live worker and the overflow queueing worker are tracked in `App.inFlight`,
+use the cancellable app worker context, and are drained on shutdown before
+storage closes. The `/flush` batch also derives its context from the app
+worker context, so shutdown cancels slot waits and in-progress exports; a
+completed job's queue deletion uses a short non-canceled bookkeeping deadline
+and runs before `Stop` returns/storage closes.
 
 ## Birthdate
 

@@ -23,8 +23,8 @@ byte-for-byte otherwise.
 `internal/bot/youtube_sanitizer.go` is a passive supergroup middleware
 registered on `sgGroup` AFTER the passive observers (membership/stats/
 summarize recorder must see the original human message first) and BEFORE
-the TikTok/Instagram/X reposters (`tiktokReposter`, `instagramReposter`,
-`xpostReposter`). Since 2026-10-05
+the TikTok/Instagram/X/Spotify reposters (`tiktokReposter`, `instagramReposter`,
+`xpostReposter`, `spotifyReposter`). Since 2026-10-05
 (PR #3) the flow is **copy-then-delete**: the bot posts one cleaned copy
 of the message and deletes the original only after the copy is confirmed.
 

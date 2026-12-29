@@ -4,7 +4,7 @@ package bot
 //
 // /flush is a supergroup command: any user can flush their own queue.
 // The flush worker iterates the caller's deferred jobs and dispatches by
-// type (tiktok, instagram, summarize). Successful and permanently failed
+// type (tiktok, instagram, spotify, summarize). Successful and permanently failed
 // jobs are removed from the queue; transient failures stay for the next
 // flush. Entries older than 48h are swept by a periodic GC loop.
 
@@ -29,6 +29,11 @@ const flushCooldown = 30 * time.Second
 // flushJobTimeout caps one entire /flush batch so a hung downstream cannot
 // keep App.inFlight pinned forever.
 const flushJobTimeout = 10 * time.Minute
+
+// deferredBookkeepingTimeout bounds queue Delete during shutdown: a job whose
+// send already succeeded must be removed before storage closes even though
+// the export context was canceled, otherwise /flush could replay it.
+const deferredBookkeepingTimeout = 5 * time.Second
 
 // errDeferredPermanent marks a deferred job that can never succeed on a
 // future retry (corrupt payload, demoted admin, ErrNoMessages, 4xx API
@@ -87,8 +92,13 @@ func (a *App) handleFlush(_ *th.Context, msg telego.Message) error {
 
 // flushDeferredJobs processes jobs sequentially and reports the outcome.
 func (a *App) flushDeferredJobs(userID int64, reportChatID int64, threadID int, jobs []storage.DeferredJob) {
-	ctx, cancel := context.WithTimeout(context.Background(), flushJobTimeout)
+	ctx, cancel := context.WithTimeout(a.workerContext(), flushJobTimeout)
 	defer cancel()
+	deleteJob := func(key string) error {
+		dctx, dcancel := context.WithTimeout(context.WithoutCancel(ctx), deferredBookkeepingTimeout)
+		defer dcancel()
+		return a.deferredQ.Delete(dctx, key)
+	}
 	snd := a.sanitizerSender()
 	succeeded, dropped, failed := 0, 0, 0
 	for _, job := range jobs {
@@ -126,6 +136,16 @@ func (a *App) flushDeferredJobs(userID int64, reportChatID int64, threadID int, 
 					err = ctx.Err()
 				}
 			}
+		case storage.DeferredSpotify:
+			var p storage.RepostPayload
+			if jErr := json.Unmarshal(job.Payload, &p); jErr != nil {
+				err = fmt.Errorf("%w: decode payload: %w", errDeferredPermanent, jErr)
+			} else {
+				err = withSpotifySlot(ctx, func() error {
+					return trySpotifyExport(ctx, snd, a.log, a.repReactor,
+						job.ChatID, job.MessageID, p.MessageThreadID, job.UserID, p.URL, p.Username, p.FirstName, p.Caption)
+				})
+			}
 		case storage.DeferredSummarize:
 			err = a.retrySummarize(ctx, job)
 		default:
@@ -133,7 +153,7 @@ func (a *App) flushDeferredJobs(userID int64, reportChatID int64, threadID int, 
 		}
 		switch {
 		case err == nil:
-			if delErr := a.deferredQ.Delete(ctx, job.Key); delErr != nil {
+			if delErr := deleteJob(job.Key); delErr != nil {
 				a.log.Warn("flush: delete completed job failed",
 					"type", job.Type, "user_id", userID, "key", job.Key, "error", delErr)
 			}
@@ -141,7 +161,7 @@ func (a *App) flushDeferredJobs(userID int64, reportChatID int64, threadID int, 
 		case errors.Is(err, errDeferredPermanent):
 			a.log.Info("flush: job permanently failed, dropping from queue",
 				"type", job.Type, "user_id", userID, "error", err)
-			if delErr := a.deferredQ.Delete(ctx, job.Key); delErr != nil {
+			if delErr := deleteJob(job.Key); delErr != nil {
 				a.log.Warn("flush: delete dropped job failed",
 					"type", job.Type, "user_id", userID, "key", job.Key, "error", delErr)
 			}
@@ -166,6 +186,19 @@ func (a *App) flushDeferredJobs(userID int64, reportChatID int64, threadID int, 
 		MessageThreadID: threadID,
 		Text:            text,
 	})
+}
+
+// withSpotifySlot runs fn under the single Spotify download slot and always
+// releases it, including when fn panics (the flush worker's recover must not
+// leave the slot occupied until restart).
+func withSpotifySlot(ctx context.Context, fn func() error) error {
+	select {
+	case spSlot <- struct{}{}:
+		defer func() { <-spSlot }()
+		return fn()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // retrySummarize re-runs a failed summarize request and edits the

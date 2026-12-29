@@ -15,6 +15,7 @@ var bktDeferred = []byte("deferred_jobs")
 const (
 	DeferredTikTok    = "tiktok"
 	DeferredInstagram = "instagram"
+	DeferredSpotify   = "spotify"
 	DeferredSummarize = "summarize"
 )
 
@@ -37,10 +38,10 @@ type DeferredJob struct {
 	CreatedAt time.Time       `json:"created_at"`
 }
 
-// RepostPayload is the type-specific data for a video-repost job
-// (DeferredTikTok, DeferredInstagram). The download is retried from the
-// permalink, so the sender identity and the original caption must survive
-// the queue.
+// RepostPayload is the type-specific data for a media-repost job
+// (DeferredTikTok, DeferredInstagram, DeferredSpotify). The download is
+// retried from the permalink, so the sender identity and the original
+// caption must survive the queue.
 type RepostPayload struct {
 	URL             string `json:"url"`
 	Username        string `json:"username"`

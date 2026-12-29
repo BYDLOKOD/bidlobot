@@ -43,6 +43,7 @@ internal/
     tiktok_comment.go     TikTok comment quote pipeline
     instagram_repost.go   Instagram reel/post repost (yt-dlp only, igSlot)
     xpost.go              X/Twitter FixTweet API single-message repost (xpostSlot)
+    spotify.go            Spotify track repost (oEmbed metadata + yt-dlp mp3, spSlot)
     referral.go           referral catalog UX
     reputation.go         praise/roast/rep economy
     rep_reaction.go       👍/👎/🤡 reaction-to-rep batcher
@@ -99,6 +100,7 @@ internal/
 |   content claim guard + middlewares, in order:          |
 |     contentClaimMiddleware -> youtubeSanitizer ->       |
 |     tiktokReposter -> instagramReposter -> xpostReposter|
+|     -> spotifyReposter                                  |
 |   games routes (slash + callbacks, after observers)     |
 |   cooldown-gated commands: /stats /flush /help          |
 |     /summarize+/итог /refs /refreg /refreport           |
@@ -124,7 +126,7 @@ Middleware order in `routes.go` (root `loggingHandler` first):
 `sgGroup.Use` chain = `membershipMessageMiddleware` ->
 `statsCountHandler` -> `repAuthorIndexMiddleware` -> professions observer ->
 `summarizeRecorder` -> `contentClaimMiddleware` -> `youtubeSanitizer` ->
-`tiktokReposter` -> `instagramReposter` -> `xpostReposter`. The
+`tiktokReposter` -> `instagramReposter` -> `xpostReposter` -> `spotifyReposter`. The
 observers MUST see the original human message before content middlewares
 replace it, and `registerGameRoutes` runs AFTER all `sgGroup.Use(...)`
 observers so slash commands are observed uniformly. `contentClaimMiddleware`
@@ -145,15 +147,18 @@ Side-effect axes:
   captcha mute/kick/welcome, birthday greetings, onboarding. This
   keeps high-volume public paths inside Telegram's 20 msg/min/chat
   budget under load.
-- Heavy media work (TikTok download/upload, xpost render/videos,
-  captcha welcome animation) runs **fire-and-forget** through
+- Heavy media work (TikTok/Instagram/Spotify download/upload, xpost
+  render/videos, captcha welcome animation) runs **fire-and-forget** through
   `shared.Go(log, name, fn)`, which spawns the goroutine behind a
   `recover` so a panic there cannot kill the process; the body builds its
   own `context.Background()` because the update loop is sequential and a
   synchronous multi-hundred-KB upload would stall every member's update.
-  These are deliberately NOT in `App.inFlight` (best-effort; shutdown may
-  lose one). Summarize and `/flush` workers ARE tracked so shutdown drains
-  them cleanly inside `ShutdownTimeout`.
+  TikTok/Instagram/xpost/captcha are deliberately NOT in `App.inFlight`
+  (best-effort; shutdown may lose one). Spotify's live and overflow-queue
+  workers ARE tracked in `App.inFlight` and use the cancellable
+  `App.workerContext()` (canceled by `App.Stop()` and by `Run` ctx), so
+  shutdown cancels outstanding downloads and drains pending queue writes
+  before storage closes. Summarize and `/flush` workers ARE tracked too.
 - Callbacks are routed by disjoint prefix predicates (`g1:` quiz/trivia,
   `ina:` inactivity menu, `pro:` professions menu, `cap:` captcha,
   `rf:` referrals, `oc:` owner chats); there is no legacy catch-all
@@ -190,12 +195,15 @@ Side-effect axes:
 
 `dm_sessions`, `warnings`, `warns_by_target`, `pending_actions`, and
 `gracekick` were removed with the retired moderation/cleanup surfaces.
-Active buckets are created idempotently in `storage.NewBoltStore`.
-`MigrateChatID` snapshots cursors before mutating and additively
-migrates all chat-scoped buckets (stats, members, chats, monthstats,
-dailystats, birthday markers, referrals, reputation, captcha + index,
-deferred_jobs, game leaderboards/rounds, inactivity, professions,
-profession_stacks, and clears stale tiktok_videos).
+The short-lived Spotify group-audio library bucket (`spotify_tracks`) is
+also no longer created or read; existing databases keep it untouched on
+disk until the bot's old data is discarded. Active buckets are created
+idempotently in `storage.NewBoltStore`. `MigrateChatID` snapshots cursors
+before mutating and additively migrates all chat-scoped buckets (stats,
+members, chats, monthstats, dailystats, birthday markers, referrals,
+reputation, captcha + index, deferred_jobs, game leaderboards/rounds,
+inactivity, professions, profession_stacks, and clears stale
+tiktok_videos).
 
 ## Key invariants
 
@@ -209,7 +217,10 @@ profession_stacks, and clears stale tiktok_videos).
    actions through inline (inline posts publicly).
 4. **Content middlewares are repost-then-delete (YT, TikTok, Instagram,
    xpost)**, never delete-first. A failed repost (or unconfirmed
-   `MessageID <= 0`) leaves the original intact.
+   `MessageID <= 0`) leaves the original intact. Spotify is add-only: it
+   NEVER deletes the original (live or `/flush`) because edits during the
+   pending upload cannot be verified through the Bot API; this also keeps
+   photos, albums, hidden link targets and formatting intact.
 5. **No third-party pings.** No user-triggered command emits
    `@handle` / `tg://user?id=` / `text_mention` for a third party;
    attribution headers render inert display names, and quoted message
@@ -222,14 +233,16 @@ profession_stacks, and clears stale tiktok_videos).
 7. **Cooldown is self-evicting.** Per-(user,command) gate sweeps
    entries older than 10m every 5m - bounded memory.
 8. **Workers respect app context.** Deferred GC, captcha sweep, birthday
-   check, `/flush` workers, and summarize take bounded contexts / `inFlight`;
-   `App.Stop()` waits `inFlight` up to `ShutdownTimeout` (10s), cancels
-   pending battle timers, flushes reaction-rep batches and stats/monthstats
-   buffers, and closes the health server before `main` closes bbolt.
-9. **Heavy sends never block the loop.** Fire-and-forget
-   `context.Background()` goroutines for media uploads/downloads, always
-   launched through `shared.Go` behind bounded concurrency slots
-   (`ttSlot`=2, `igSlot`=1, `xpostSlot`=1) and SSRF-hardened HTTP clients.
+   check, `/flush` workers, summarize, and Spotify live/overflow workers take
+   bounded/cancellable contexts and `inFlight`; `App.Stop()` cancels
+   `workerContext()` then waits `inFlight` up to `ShutdownTimeout` (10s),
+   cancels pending battle timers, flushes reaction-rep batches and
+   stats/monthstats buffers, and closes the health server before `main`
+   closes bbolt.
+9. **Heavy sends never block the loop.** Media workers run through
+   `shared.Go` behind bounded concurrency slots (`ttSlot`=2, `igSlot`=1,
+   `spSlot`=1, `xpostSlot`=1) and SSRF-hardened HTTP clients. `spSlot` is
+   released via `defer` (including panics) both live and on deferred replay.
 10. **Privacy + admin guard inputs.** Without `setprivacy: disabled`
     the sanitizer/reposters/summarize recorder never see message
     content; startup logs report `can_read_all`.
@@ -275,6 +288,12 @@ captcha), `message_reaction` (membership + battle + reputation report),
 | Instagram login-walled or rate-limited answer | `instagram_repost.go` | retryable: the full ladder, then the deferred queue (`/flush` retries with the same proxy/cookies) |
 | Instagram 4xx send rejection (too large, forbidden) | `instagram_repost.go` | public decline note; original kept; never queued |
 | Instagram transient send failure (transport, 429, 5xx) | `instagram_repost.go` | enqueue to the deferred queue; `/flush` replays it |
+| Spotify metadata/audio unavailable | `spotify.go` | oEmbed/embed 4xx, empty title, missing artist, yt-dlp "No results"/unavailable markers, or exit 0 with no file (empty search) -> catalogue decline, never queued |
+| Spotify metadata/download transient failure | `spotify.go` | oEmbed/embed network/429/5xx/missing metadata or yt-dlp transport failure -> deferred queue (`spotify`), `/flush` retries metadata+download+upload |
+| Spotify audio over 50 MiB or 4xx send refusal | `spotify.go` | catalogue decline, original kept, never queued |
+| Spotify transient send failure (transport, 429, 5xx) | `spotify.go` | deferred queue; `/flush` replays download+upload and keeps the original (contents unverifiable) |
+| Spotify original edit / replay | `spotify.go` | original is never deleted (live or `/flush` replay): edits during the pending upload cannot be verified, and photos/albums/hidden link targets/formatting are preserved |
+| Spotify temp dir failure / slot panic / shutdown | `spotify.go`, `deferred.go`, `app.go` | temp dir failure queues or declines; `withSpotifySlot` defers release; live+queue workers and `/flush` batches use the cancellable worker context; Stop cancels slot waits/exports, drains completed queue bookkeeping before DB close |
 | xpost any failure | `xpost.go` | decline note; original kept (never deleted) |
 | YT sanitizer copy fail (any part) | `youtube_sanitizer.go` | original left intact; partial long-caption posts rolled back |
 | summarize provider fail | `summarize.go` | enqueue to deferred queue; placeholder stays |
@@ -295,27 +314,33 @@ captcha), `message_reaction` (membership + battle + reputation report),
 ## Deferred queue
 
 `internal/bot/deferred.go` + `storage/deferred_repo.go`. Per-user
-retry queue for failed **TikTok and Instagram exports** and
+retry queue for failed **TikTok, Instagram and Spotify exports** and
 **summarize** calls (commits 81f45c9, 47cdd99; Instagram added
-2026-09-25). Public `/flush` (30s cooldown) processes
-the caller's own jobs sequentially in a background goroutine: tiktok
--> `tryTikTokExport` (full download->validate->upload->delete cycle for
-videos and photo slideshows; a transient error keeps the job, while a
-permanent outcome - over-limit slideshow, over-cap slide/soundtrack,
-4xx upload - is reported once and dropped), instagram ->
-`tryInstagramExport` (same cycle through the shared tail; a post that
+2026-09-25, Spotify added 2026-12-29). Public `/flush` (30s cooldown)
+processes the caller's own jobs sequentially in a background goroutine:
+tiktok -> `tryTikTokExport` (full download->validate->upload->delete
+cycle for videos and photo slideshows; a transient error keeps the job,
+while a permanent outcome - over-limit slideshow, over-cap
+slide/soundtrack, 4xx upload - is reported once and dropped), instagram
+-> `tryInstagramExport` (same cycle through the shared tail; a post that
 carries no video, or an upload Telegram refuses with a 4xx, is
-reported once and dropped - both reposters drop such a job instead of
-re-downloading it on every `/flush`), summarize -> `retrySummarize`
-(re-runs
+reported once and dropped), spotify -> `trySpotifyExport` (oEmbed/embed
+metadata -> yt-dlp audio -> `sendAudio`, original never deleted;
+a missing track/artist, empty search result, oversized file or 4xx refusal
+is reported once, returned as `errDeferredPermanent` so it is counted as
+dropped, and removed from the queue), summarize -> `retrySummarize` (re-runs
 `Summarize`, edits the placeholder with 25s timeout). Success ->
-`Delete(key)`. Storage: `deferred_jobs`, key `dj:<zero-padded
+`Delete(key)` (completed-job deletes use a 5s non-canceled bookkeeping
+context so shutdown cannot close storage before the entry is removed).
+The batch context derives from `App.workerContext()`, so Stop cancels slot
+waits and in-progress exports; the tracked flush worker is waited on before
+storage closes. Storage: `deferred_jobs`, key `dj:<zero-padded
 UnixNano>` (lexicographic FIFO), JSON `DeferredJob{user_id, type,
 chat_id, message_id, message_thread_id, payload, created_at}`, TTL
 48h, GC every 10 min. `message_thread_id` is optional
-(`json:"message_thread_id,omitempty"`): a retried TikTok/photo repost
-returns to its original topic, while older rows without the field stay
-readable and land in the general topic.
+(`json:"message_thread_id,omitempty"`): a retried TikTok/photo/Instagram/
+Spotify repost returns to its original topic, while older rows without
+the field stay readable and land in the general topic.
 Always wired; nil queue (tests) -> failures fall back to decline
 replies.
 

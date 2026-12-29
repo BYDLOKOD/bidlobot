@@ -36,18 +36,20 @@ const (
 )
 
 type App struct {
-	bot         *telego.Bot
-	log         *slog.Logger
-	handlerMu   sync.Mutex
-	handler     *th.BotHandler
-	stopped     bool
-	adminCache  *shared.AdminCache
-	statsBuffer *stats.Buffer
-	monthBuffer *monthstats.Buffer
-	memberSvc   *membership.Service
-	inlineSvc   *InlineService
-	games       *GamesRegistry
-	cooldown    *cooldown
+	bot          *telego.Bot
+	log          *slog.Logger
+	handlerMu    sync.Mutex
+	handler      *th.BotHandler
+	stopped      bool
+	workerCtx    context.Context
+	workerCancel context.CancelFunc
+	adminCache   *shared.AdminCache
+	statsBuffer  *stats.Buffer
+	monthBuffer  *monthstats.Buffer
+	memberSvc    *membership.Service
+	inlineSvc    *InlineService
+	games        *GamesRegistry
+	cooldown     *cooldown
 
 	// summarize is the always-on Pi/OMP summarization feature.
 	// nil only in tests that do not wire it.
@@ -134,17 +136,43 @@ type AdmissionAttemptStore interface {
 // constructor parameter (not a setter) so the type system forbids
 // forgetting it.
 func NewApp(bot *telego.Bot, sender shared.TelegramAPI, log *slog.Logger, adminCache *shared.AdminCache, statsBuffer *stats.Buffer, monthBuffer *monthstats.Buffer, memberSvc *membership.Service, inlineSvc *InlineService) *App {
+	workerCtx, workerCancel := context.WithCancel(context.Background())
 	return &App{
-		bot:         bot,
-		leaver:      bot,
-		sender:      sender,
-		log:         log,
-		adminCache:  adminCache,
-		statsBuffer: statsBuffer,
-		monthBuffer: monthBuffer,
-		memberSvc:   memberSvc,
-		inlineSvc:   inlineSvc,
-		cooldown:    newCooldown(),
+		bot:          bot,
+		leaver:       bot,
+		sender:       sender,
+		log:          log,
+		workerCtx:    workerCtx,
+		workerCancel: workerCancel,
+		adminCache:   adminCache,
+		statsBuffer:  statsBuffer,
+		monthBuffer:  monthBuffer,
+		memberSvc:    memberSvc,
+		inlineSvc:    inlineSvc,
+		cooldown:     newCooldown(),
+	}
+}
+
+// workerContext returns the cancellable context shared by tracked background
+// content workers. App literals built in tests without NewApp fall back to
+// context.Background so they keep working.
+func (a *App) workerContext() context.Context {
+	a.handlerMu.Lock()
+	defer a.handlerMu.Unlock()
+	if a.workerCtx != nil {
+		return a.workerCtx
+	}
+	return context.Background()
+}
+
+// cancelWorkers cancels outstanding background media workers so shutdown can
+// drain their queue writes before storage closes.
+func (a *App) cancelWorkers() {
+	a.handlerMu.Lock()
+	cancel := a.workerCancel
+	a.handlerMu.Unlock()
+	if cancel != nil {
+		cancel()
 	}
 }
 
@@ -267,6 +295,8 @@ func (a *App) Run(ctx context.Context, statsH *stats.Handler) error {
 		return nil
 	}
 	a.handlerMu.Unlock()
+	stopWorkers := context.AfterFunc(ctx, a.cancelWorkers)
+	defer stopWorkers()
 
 	// Bot-local poll loop instead of telego's UpdatesViaLongPolling: the
 	// loop must heartbeat /health after every successful getUpdates call
@@ -433,6 +463,7 @@ func (a *App) Stop() {
 	a.stopped = true
 	bh := a.handler
 	a.handlerMu.Unlock()
+	a.cancelWorkers()
 
 	if bh != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), ShutdownTimeout)

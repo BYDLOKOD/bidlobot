@@ -95,8 +95,7 @@ func registerRoutes(
 		sgGroup.Use(summarizeRecorder(a.summarize))
 	}
 	// Per-update claim flag: when one message contains links from multiple
-	// platforms (YouTube/TikTok/Instagram/X), only the first matching
-	// content middleware claims and deletes+reposts it.
+	// platforms, only the first matching content middleware handles it.
 	sgGroup.Use(contentClaimMiddleware())
 
 	// Runs after the passive observers (membership/stats see the original
@@ -114,6 +113,10 @@ func registerRoutes(
 
 	// X post render and media downloads run asynchronously behind one slot.
 	sgGroup.Use(xpostReposter(a))
+
+	// Spotify track links: oEmbed metadata + yt-dlp audio download, repost
+	// attributed. Same claim guard and repost-then-delete contract.
+	sgGroup.Use(spotifyReposter(a))
 
 	// Game routes (dice, battle, quiz, 8ball, roast/praise, etc.) are
 	// registered AFTER all sgGroup.Use(...) observers so every slash
