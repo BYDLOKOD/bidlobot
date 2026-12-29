@@ -24,6 +24,7 @@ Telegram bot for IT-community supergroups: single Go binary, embedded `bbolt` da
 | **YouTube** | Strips `si=` and `is=` share-tracking params (entity-preserving copy-then-delete; leaves `code`/`pre` spans untouched) | Passive in supergroup |
 | **TikTok** | Video repost (`tikwm` → `yt-dlp`), photo slideshows with original audio, and comment quoting; bounded `ttSlot` concurrency and `/flush` retries | Passive in supergroup |
 | **Instagram** | Reel/post video repost via `yt-dlp` (optional `INSTAGRAM_PROXY` / `INSTAGRAM_COOKIES`), bounded `igSlot` concurrency, and `/flush` retries | Passive in supergroup |
+| **Spotify** | Reply to a track link with playable audio from the [chat library](docs/llm/50_telegram.md#spotify-track-links) | Everyone in supergroup |
 | **X / Twitter** | Single-message repost (text + photos/videos + canonical link) via FixTweet API with Russian auto-translation for non-ru/en posts | Passive in supergroup |
 | **Summarization** | `/summarize [N] [questions]` (alias `/итог`) — RAM-window digest via `omp` (DeepSeek V4 Flash) with estimated cost footer | Supergroup admins |
 | **Deferred retries** | `/flush` — replay your failed TikTok / Instagram exports and `/summarize` calls (48h TTL) | Everyone in supergroup |
@@ -42,7 +43,7 @@ flowchart LR
 
     APP --> OBS["Observers (membership -> stats -> rep-index -> professions -> summarize)"]
     OBS --> CLAIM["contentClaimMiddleware"]
-    CLAIM --> MEDIA["YouTube -> TikTok -> Instagram -> XPost"]
+    CLAIM --> MEDIA["YouTube -> TikTok -> Instagram -> XPost -> Spotify"]
     MEDIA --> ROUTES["Games & Commands (gateMsg cooldown)"]
     ROUTES --> DB[("bbolt (/var/lib/bidlobot/bidlobot.db)")]
     OBS --> DB
@@ -52,12 +53,18 @@ flowchart LR
 - **SSRF & subprocess hardening:** outbound media HTTP clients block loopback/private/link-local/CGNAT IPs in `DialContext` and validate HTTPS/allowlists on every redirect hop; `omp`, `yt-dlp`, and `ffprobe` run in isolated process groups (`Setpgid`) with hard timeouts and stripped secrets.
 - **Forum topics:** reposts, declines, `/summarize`, `/flush`, and cooldown notices preserve `MessageThreadID`.
 
+To add a Spotify track, a group admin uploads a shareable Telegram audio file
+with just its `https://open.spotify.com/track/…` link as the caption. Anyone
+in that group can then post the link to get an audio reply in the same topic.
+The bot keeps the original link and uses Telegram's copy of the recording.
+It does not download audio from Spotify.
+
 ---
 
 ## Quick Start
 
 > [!IMPORTANT]
-> Content pipelines (YouTube, TikTok, Instagram, X, `/summarize`) require full message visibility. In `@BotFather`, run `/setprivacy` → **Disable**, then **remove and re-add the bot** to every chat (Telegram caches privacy mode at join time).
+> Content pipelines (YouTube, TikTok, Instagram, X, Spotify, `/summarize`) require full message visibility. In `@BotFather`, run `/setprivacy` → **Disable**, then **remove and re-add the bot** to every chat (Telegram caches privacy mode at join time).
 
 > [!WARNING]
 > Telegram allows only one active `getUpdates` poller per bot token. Stop any production instance before running locally with the same `TG_BOT_TOKEN`.

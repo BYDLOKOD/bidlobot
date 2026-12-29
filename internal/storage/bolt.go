@@ -40,6 +40,7 @@ var buckets = []string{
 	"admission_attempts",
 	"deferred_jobs",
 	"tiktok_videos",
+	"spotify_tracks",
 	"birthday_greeted",
 	"inactivity_settings",
 	"professions",

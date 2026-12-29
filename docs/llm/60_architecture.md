@@ -43,6 +43,7 @@ internal/
     tiktok_comment.go     TikTok comment quote pipeline
     instagram_repost.go   Instagram reel/post repost (yt-dlp only, igSlot)
     xpost.go              X/Twitter FixTweet API single-message repost (xpostSlot)
+    spotify.go            Spotify track links and same-chat audio replies
     referral.go           referral catalog UX
     reputation.go         praise/roast/rep economy
     rep_reaction.go       👍/👎/🤡 reaction-to-rep batcher
@@ -99,6 +100,7 @@ internal/
 |   content claim guard + middlewares, in order:          |
 |     contentClaimMiddleware -> youtubeSanitizer ->       |
 |     tiktokReposter -> instagramReposter -> xpostReposter|
+|     -> spotifyReposter                                  |
 |   games routes (slash + callbacks, after observers)     |
 |   cooldown-gated commands: /stats /flush /help          |
 |     /summarize+/итог /refs /refreg /refreport           |
@@ -124,7 +126,7 @@ Middleware order in `routes.go` (root `loggingHandler` first):
 `sgGroup.Use` chain = `membershipMessageMiddleware` ->
 `statsCountHandler` -> `repAuthorIndexMiddleware` -> professions observer ->
 `summarizeRecorder` -> `contentClaimMiddleware` -> `youtubeSanitizer` ->
-`tiktokReposter` -> `instagramReposter` -> `xpostReposter`. The
+`tiktokReposter` -> `instagramReposter` -> `xpostReposter` -> `spotifyReposter`. The
 observers MUST see the original human message before content middlewares
 replace it, and `registerGameRoutes` runs AFTER all `sgGroup.Use(...)`
 observers so slash commands are observed uniformly. `contentClaimMiddleware`
@@ -184,6 +186,7 @@ Side-effect axes:
 | `deferred_jobs` | `dj:<zero-padded UnixNano>` | JSON `DeferredJob` (FIFO) |
 | `birthday_greeted` | `bg:<absChatID>:<YYYY-MM-DD>:<userID>` | 8-byte BE UTC timestamp; 48h TTL |
 | `tiktok_videos` | `tv:<absChatID>:<videoID>` | message id of the bot TikTok repost |
+| `spotify_tracks` | `c:<absChatID>` sub-bucket, keyed by track ID | Telegram audio message ID in decimal |
 | `inactivity_settings` | `c:<absChatID>` | inactivity threshold in elapsed hours |
 | `professions` | `c:<absChatID>` | JSON entries with a profession name and stable Telegram user IDs |
 | `profession_stacks` | `mc:<absChatID>:<userID>` | JSON list of canonical technology names |
@@ -195,7 +198,7 @@ Active buckets are created idempotently in `storage.NewBoltStore`.
 migrates all chat-scoped buckets (stats, members, chats, monthstats,
 dailystats, birthday markers, referrals, reputation, captcha + index,
 deferred_jobs, game leaderboards/rounds, inactivity, professions,
-profession_stacks, and clears stale tiktok_videos).
+profession_stacks, and clears stale tiktok_videos and spotify_tracks).
 
 ## Key invariants
 
@@ -209,7 +212,7 @@ profession_stacks, and clears stale tiktok_videos).
    actions through inline (inline posts publicly).
 4. **Content middlewares are repost-then-delete (YT, TikTok, Instagram,
    xpost)**, never delete-first. A failed repost (or unconfirmed
-   `MessageID <= 0`) leaves the original intact.
+   `MessageID <= 0`) leaves the original intact. Spotify always keeps the original.
 5. **No third-party pings.** No user-triggered command emits
    `@handle` / `tg://user?id=` / `text_mention` for a third party;
    attribution headers render inert display names, and quoted message

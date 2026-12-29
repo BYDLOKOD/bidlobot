@@ -12,6 +12,8 @@ touches:
   - internal/bot/captcha.go
   - internal/domain/birthday/
   - internal/bot/routes.go
+  - internal/bot/spotify.go
+  - internal/storage/spotify_repo.go
   - internal/bot/inline.go
   - internal/bot/inactivity.go
   - internal/bot/professions.go
@@ -38,6 +40,25 @@ See also: [PRD.md](PRD.md), [30_stats.md](30_stats.md), [60_architecture.md](60_
 | `channel` | Ignored |
 
 Groups auto-migrate to supergroup at ~200 members, public username, or persistent history. Migration changes chat_id - handle `migrate_to_chat_id` error.
+
+## Spotify track links
+
+The same supergroup sender check as TikTok and Instagram applies. A member can
+post an `open.spotify.com/track/<id>` URL in text, a photo caption or a
+Telegram text link. The bot accepts 22 case-sensitive alphanumeric characters,
+an optional `intl-xx/` prefix and share parameters. It never follows the URL.
+Earlier content handlers have priority on mixed messages.
+
+An admin adds or replaces a recording by posting one Telegram audio message
+with just the track URL in its caption. Forwarded, protected and album uploads
+are excluded. The bot stores the source message ID in that group's library.
+On a hit, `copyMessage` replies to the request in its topic with the current
+source media and a canonical link. Editing the source media changes what is
+copied. The bot leaves the request in place.
+
+An unknown track gets a setup hint at most once per group every five minutes.
+If Telegram reports a deleted source, the bot removes only the matching entry
+and treats the request as a miss. Other failures preserve the binding.
 
 ## Birthdate
 

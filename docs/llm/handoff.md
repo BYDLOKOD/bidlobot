@@ -1,5 +1,12 @@
 # Handoff
 
+## Spotify track links (2026-12-29)
+
+- Added [same-chat audio replies](50_telegram.md#spotify-track-links) for
+  supergroup members. Admins populate each library with Telegram audio.
+- No Spotify credentials or external downloads. Live playback still needs
+  confirmation in Telegram. No deployment.
+
 ## Repost attribution fixes (2026-12-23)
 
 - Upstream `master` pulled to `b04b2ca` (Instagram short-share links).
