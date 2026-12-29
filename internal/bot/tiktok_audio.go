@@ -12,6 +12,12 @@ import (
 
 var errTikTokAudioTooLarge = errors.New("tiktok: soundtrack exceeds Telegram's audio upload limit")
 
+// tiktokAudioDownloadTimeout caps one soundtrack stream (up to 50 MiB) so
+// a stalled CDN body cannot pin a ttSlot indefinitely even when the caller's
+// slideshow budget has many minutes remaining. Package-level so tests can
+// shrink it.
+var tiktokAudioDownloadTimeout = mirrorDownloadTimeout
+
 // downloadTikTokAudio streams the original track unchanged. Telegram music
 // uploads share the 50 MiB video cap. The byte count, not Content-Length alone,
 // bounds chunked or incorrectly reported bodies; failed files are removed.
@@ -20,7 +26,9 @@ func downloadTikTokAudio(ctx context.Context, client *http.Client, rawURL, path 
 	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil {
 		return errors.New("tiktok: invalid soundtrack URL")
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	dlCtx, cancel := context.WithTimeout(ctx, tiktokAudioDownloadTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(dlCtx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return fmt.Errorf("building audio request: %w", err)
 	}

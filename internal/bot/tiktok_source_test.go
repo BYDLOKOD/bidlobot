@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/mymmrac/telego"
 )
@@ -331,5 +332,96 @@ func TestPreviewOutputTruncates(t *testing.T) {
 	}
 	if short := previewOutput([]byte(" boom \n"), 400); short != "boom" {
 		t.Errorf("short output = %q, want trimmed", short)
+	}
+}
+
+func TestT3TikTokHTTPClientDoesNotCapStreamAt30s(t *testing.T) {
+	if tiktokCommentHTTPClient.Timeout != 0 {
+		t.Fatalf("tiktokCommentHTTPClient.Timeout = %v, want 0 (ctx-bounded streaming so 120s mirrorDownloadTimeout works)", tiktokCommentHTTPClient.Timeout)
+	}
+	srt, ok := tiktokCommentHTTPClient.Transport.(*safeRoundTripper)
+	if !ok {
+		t.Fatalf("transport = %T, want *safeRoundTripper", tiktokCommentHTTPClient.Transport)
+	}
+	tr, ok := srt.base.(*http.Transport)
+	if !ok {
+		t.Fatalf("base transport = %T, want *http.Transport", srt.base)
+	}
+	if tr.ResponseHeaderTimeout <= 0 || tr.ResponseHeaderTimeout > 45*time.Second {
+		t.Fatalf("ResponseHeaderTimeout = %v, want bounded header timeout (e.g. 30s)", tr.ResponseHeaderTimeout)
+	}
+}
+
+func TestT4DownloadFromMirrorRetriesTransientAndFailsFastPermanent(t *testing.T) {
+	// Transient tikwm rate limit (-1) + HTTP 503 -> succeeds on attempt 3 without yt-dlp.
+	var metaAttempts atomic.Int32
+	var cdnAttempts atomic.Int32
+	payload := []byte("valid-mp4-stream")
+	withTikwmMediaServer(t, func(w http.ResponseWriter, r *http.Request, base string) {
+		switch r.URL.Path {
+		case tikwmPathVideo:
+			switch metaAttempts.Add(1) {
+			case 1:
+				_, _ = w.Write([]byte(`{"code":-1,"msg":"Free Api Limit: 1 request/second."}`))
+			case 2:
+				w.WriteHeader(http.StatusServiceUnavailable)
+			default:
+				_, _ = w.Write([]byte(ttMediaJSON(base+"/v.mp4", int64(len(payload)))))
+			}
+		case "/v.mp4":
+			if cdnAttempts.Add(1) == 1 {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			_, _ = w.Write(payload)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	dlp := stubYtDlp(t, func(string, string) (string, error) {
+		return "", errors.New("yt-dlp must not run when mirror succeeds on retry")
+	})
+
+	post, err := downloadTikTok(context.Background(), "https://vt.tiktok.com/ZSabc/", t.TempDir())
+	if err != nil {
+		t.Fatalf("downloadTikTok should recover from transient tikwm/CDN faults, got: %v", err)
+	}
+	if metaAttempts.Load() != 3 || cdnAttempts.Load() != 2 || dlp.Load() != 0 {
+		t.Fatalf("attempts meta=%d cdn=%d ytdlp=%d, want 3/2/0", metaAttempts.Load(), cdnAttempts.Load(), dlp.Load())
+	}
+	got, err := os.ReadFile(post.VideoPath)
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("downloaded bytes = %q, err = %v", got, err)
+	}
+
+	// Permanent 404 on CDN must NOT retry.
+	var permanentCDNAttempts atomic.Int32
+	withTikwmMediaServer(t, func(w http.ResponseWriter, r *http.Request, base string) {
+		switch r.URL.Path {
+		case tikwmPathVideo:
+			_, _ = w.Write([]byte(ttMediaJSON(base+"/missing.mp4", 100)))
+		default:
+			permanentCDNAttempts.Add(1)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	if _, err := downloadFromMirror(context.Background(), srv0(), "https://www.tiktok.com/@u/video/1", t.TempDir()); err == nil {
+		t.Fatal("expected error on 404 CDN")
+	}
+	if permanentCDNAttempts.Load() != 1 {
+		t.Fatalf("permanent 404 CDN retried %d times, want 1", permanentCDNAttempts.Load())
+	}
+
+	// Permanent tikwm code=-1 ("Url parsing is failed!") must NOT retry.
+	var permanentMetaAttempts atomic.Int32
+	withTikwmMediaServer(t, func(w http.ResponseWriter, _ *http.Request, _ string) {
+		permanentMetaAttempts.Add(1)
+		_, _ = w.Write([]byte(`{"code":-1,"msg":"Url parsing is failed! Please check url."}`))
+	})
+	if _, err := downloadFromMirror(context.Background(), srv0(), "https://www.tiktok.com/@u/video/1", t.TempDir()); err == nil {
+		t.Fatal("expected error on permanent tikwm code=-1")
+	}
+	if permanentMetaAttempts.Load() != 1 {
+		t.Fatalf("permanent tikwm code=-1 retried %d times, want 1", permanentMetaAttempts.Load())
 	}
 }
