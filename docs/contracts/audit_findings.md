@@ -12,7 +12,7 @@
 | `05` | `internal/domain/` и `internal/games/` (гонки, HTML-инъекция, `pi_runner`, `stats`, `quiz`/`battle`, `captcha`, `membership`) | `done` | 8 | 12 |
 | `06` | `cmd/bidlobot/` и `internal/bot/` core (wiring, shutdown, `routes.go`, `admission`, `rep_reaction`, `referral`, `inline`, `config`, чистка мёртвого кода) | `done` | 8 | 11 |
 | `07` | `internal/bot/` медиа/контент/очередь (SSRF, `/flush`, `tiktok`, `instagram`, `xpost`, `youtube`, `summarize`, `MessageThreadID`) | `done` | 10 | 8 |
-| `09` | CI/CD, Docker, backup/deploy-скрипты и синхронизация `docs/llm/*`, `README.md`, `CLAUDE.md` | `pending` | 4 | 10 |
+| `09` | CI/CD, Docker, backup/deploy-скрипты и синхронизация `docs/llm/*`, `README.md`, `CLAUDE.md` | `done` | 4 | 10 |
 
 ## Детальный реестр подтверждённых багов
 
@@ -83,8 +83,8 @@
 - **M10 [HIGH]** `tiktok_repost.go:365`, `instagram_repost.go:341`, `tiktok_source.go:132,165`, `summarize.go:148` — неверная классификация `>50 MiB` / `ErrNoMessages` / `context.Canceled` / битого JSON как временных ошибок.
 - **M11 [MEDIUM]** `repost_common.go:136-214,278-319`, `tiktok_comment.go:147-154,743-761`, `instagram_repost.go:293`, `routes.go:104-116` — грязный `workDir` между попытками `ytDlpRetry`, `time.Sleep` без `ctx`, отсутствие проверки `sent == nil || sent.MessageID <= 0`, `tikwmPace` без `ctx` и сканирование комментариев без дедлайна, потеря `msg.Text` в Instagram, конфликт нескольких контент-middleware на одном сообщении.
 
-### Задача 09 — CI/CD, деплой, бэкапы и синхронизация документации (`pending`)
-- **O1 [HIGH]** `.github/workflows/ci.yml:67` (непиненный `actions/checkout@v4`, лишний `fetch-depth: 0`, нет `gofmt`/`validate.sh`) и `publish.yml` (нет `concurrency`, нет `-race`, избыточный `packages: write`, хрупкий `sed`).
-- **O2 [HIGH]** `deploy/backup.sh` (нет `trap` перезапуска бота, нет `flock`, небезопасная ротация на пробелах, нет `sync`) и мёртвый дубль `scripts/backup.sh` (удаляется в T09).
-- **O3 [MEDIUM]** `Dockerfile` (`ARG YT_DLP_SHA256`, лишние `git`/`backups`, устаревшие комментарии), `deploy/env.example` и `.env.example` (пропущенные переменные, удаление `CLEANUP_*`), мёртвые VM100-скрипты `.omp/skills/bidlobot-deploy/scripts/{deploy,status}.sh` (удаляются в T09, правка `deepseek.com/default/key` сохраняется в `docs/llm/70_deployment.md`).
-- **O4 [MEDIUM]** `docs/llm/validate.sh` (`cd ... || exit` + проверка закрывающего `---`), `docs/llm/56_tiktok_repost.md` (отсутствует закрывающий `---`), битые ссылки на `10_scope.md`/удалённые бинари/пакеты и 33 stale specs в `README.md`, `CLAUDE.md`, `docs/llm/*`.
+### Задача 09 — CI/CD, деплой, бэкапы и синхронизация документации (`done`)
+- **O1 [HIGH]** `.github/workflows/ci.yml:67` (непиненный `actions/checkout@v4`, лишний `fetch-depth: 0`, нет `gofmt`/`validate.sh`) и `publish.yml` (нет `concurrency`, нет `-race`, избыточный `packages: write`, хрупкий `sed`) — исправлены в T09.
+- **O2 [HIGH]** `deploy/backup.sh` (добавлены `trap` перезапуска бота, `flock`, NUL-безопасная ротация, `sync`) и мёртвый дубль `scripts/backup.sh` (удалён в T09).
+- **O3 [MEDIUM]** `Dockerfile` (`ARG YT_DLP_SHA256`, удалены `git`/`backups`), `deploy/env.example` и `.env.example` (удалены `CLEANUP_*`, добавлены `HEALTH_PORT`/`CAPTCHA_*`/`BIRTHDAY_ENABLED`), мёртвые VM100-скрипты `.omp/skills/bidlobot-deploy/scripts/{deploy,status}.sh` удалены в T09 с сохранением `deepseek.com/default/key` в `docs/llm/70_deployment.md`.
+- **O4 [MEDIUM]** `docs/llm/validate.sh` (`cd "$ROOT" || exit 1` + проверка закрывающего `---`, SHA-256 закреплён в `judge_manifest.md`), `docs/llm/56_tiktok_repost.md` (закрывающий `---`) и полная синхронизация `README.md`, `CLAUDE.md`, `docs/llm/*` (0 errors, 0 warnings, 0 stale).

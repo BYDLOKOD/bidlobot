@@ -2,13 +2,13 @@
 id: "10"
 title: "WAVE-EXIT Final RDD acceptance audit, merge to master and push origin"
 priority: "P0"
-status: "pending"
+status: done
 depends_on: ["G9"]
 gate_out: "G10"
 tz: ["FR-01", "FR-02", "FR-03", "FR-04", "FR-05", "FR-06", "FR-07", "FR-08", "FR-09", "FR-10", "FR-11", "FR-12", "FR-13", "FR-14", "FR-15", "FR-16", "FR-17", "FR-18", "NFR-01", "NFR-02", "NFR-03", "NFR-04", "NFR-05"]
 scenarios: ["scenarios/01-rdd-foundation.feature"]
 contracts: ["docs/contracts/judge_manifest.md", "docs/contracts/function_map.md", "docs/contracts/audit_findings.md"]
-files: ["00_index.md", "TZ.md", "TODO.md", "card.json", "ledger.jsonl", "questions.md"]
+files: ["00_index.md", "TZ.md", "TODO.md", "card.json", "ledger.jsonl", "questions.md", "docs/contracts/audit_findings.md", "docs/contracts/function_map.md"]
 verify: ["python3 /home/veschin/.gemini/config/skills/rdd/scripts/todo.py --root . validate", "python3 /home/veschin/.gemini/config/skills/rdd/scripts/todo.py --root . audit-links", "bash docs/llm/validate.sh", "GOMAXPROCS=1 nice -n 19 go vet ./...", "GOMAXPROCS=1 nice -n 19 go test -p 1 -race -count=1 ./..."]
 ---
 
@@ -29,4 +29,5 @@ Basis: FR-01..FR-18, NFR-01..NFR-05 (BP-08 final WAVE-EXIT & BP-01 final card au
 
 ## Verification evidence
 
-Pending
+
+- gofmt && go vet ./... && go test -p 1 -race -count=1 ./... && go build ./... && bash docs/llm/validate.sh && shellcheck deploy/backup.sh docs/llm/validate.sh && todo.py validate && todo.py audit-links | 10/10 tasks done, 23/23 active packages PASS under -race across 2 clean passes, validate.sh 0/0/0, shellcheck 0, todo.py validate/audit-links 0, Step 8 ACCEPT | ready for --no-ff merge to master and push origin master

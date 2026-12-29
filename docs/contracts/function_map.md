@@ -29,6 +29,6 @@
 | `internal/testutil` | NFR-02, NFR-04 | present | keep | Тестовые моки и фабрики обновлений (`MockAPI`). |
 | `internal/text` | FR-01..FR-16, NFR-04 | present (fixed T06) | keep | Единый каталог русских сообщений; мёртвые константы `ErrSummarize*` удалены в T06. |
 | `internal/farmweb/`, `internal/gameengine/` | NFR-04 | retired (T01) | retire | Пустые локальные директории удалены в T01. |
-| `scripts/backup.sh`, `.omp/skills/bidlobot-deploy/scripts/{deploy,status}.sh` | NFR-04, NFR-05 | dead (VM-era / duplicate) | retire | Удаляются в T09 (небезопасный дубль `deploy/backup.sh` и VM100-скрипты). |
-| `Dockerfile`, `docker-compose.yml`, `.github/workflows/*`, `deploy/*` | FR-18, NFR-03, NFR-05 | partial | change | В работе T09: SHA-пининг `ci.yml`, concurrency/`-race` в `publish.yml`, `Dockerfile`, `trap`/`flock` в `deploy/backup.sh`, `env.example`. |
-| `README.md`, `CLAUDE.md`, `AGENTS.md`, `docs/llm/*` | FR-18, NFR-04, NFR-05 | partial | change | В работе T09: `validate.sh`, закрывающий `---` в `56_tiktok_repost.md`, синхронизация `README.md`/`CLAUDE.md`/`docs/llm/*`. |
+| `scripts/backup.sh`, `.omp/skills/bidlobot-deploy/scripts/{deploy,status}.sh` | NFR-04, NFR-05 | retired (T09) | retire | Удалены в T09 (дубль `deploy/backup.sh` и VM100-скрипты). |
+| `Dockerfile`, `docker-compose.yml`, `.github/workflows/*`, `deploy/*` | FR-18, NFR-03, NFR-05 | present (fixed T09) | keep | SHA-пининг `ci.yml`, `concurrency`+`-race`+`grep` в `publish.yml`, `YT_DLP_SHA256` в `Dockerfile`, `flock`+`EXIT`-trap+NUL-ротация в `deploy/backup.sh`, актуальные `env.example`. |
+| `README.md`, `CLAUDE.md`, `AGENTS.md`, `docs/llm/*` | FR-18, NFR-04, NFR-05 | present (fixed T09) | keep | `validate.sh` (`cd ... \|\| exit 1` + закрывающий `---`), синхронизированы все спецификации (0 errors, 0 warnings, 0 stale, чистый `shellcheck`). |
