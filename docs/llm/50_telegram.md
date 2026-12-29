@@ -71,14 +71,12 @@ says `Аудио: поиск YouTube по метаданным Spotify (не з�
 The audio is uploaded with `sendAudio` to the same chat/topic, with the same
 `👤 Name писал(а):` attribution caption as other reposts and `Title`/`Performer`
 from the metadata (capped at 64 characters). Reactions on the bot's audio are
-credited to the original sender. The original is deleted only after a
-confirmed send (`MessageID > 0`) AND only when the bot reproduced the whole
-original: no photo or album item, caption not truncated/defused by the
-caption budget, and only plain `url` entities whose visible text already
-contains the URL (no hidden `text_link` targets, mentions or formatting
-entities). Otherwise the original is kept. A deferred `/flush` replay never
-deletes the original because the message could have been edited since the
-queued snapshot and the Bot API cannot verify its current contents.
+credited to the original sender. The original message is NEVER deleted,
+neither live nor on deferred replay: the user can edit the message while the
+download/upload is pending, and the Bot API cannot read the current message
+back to verify its contents; deleting by ID could destroy the edited text
+while posting the old track. This also preserves photos, albums, truncated
+captions, hidden link targets and formatting the audio caption does not copy.
 
 A single concurrency slot (`spSlot` = 1) bounds `yt-dlp`/`ffmpeg` work; its
 release is deferred so a panic cannot leak the slot. Overflow links and
@@ -92,7 +90,10 @@ one catalogue decline note, are never queued, and count as `отброшено` 
 `/flush` summary. A failed repost leaves the original untouched. Both the
 live worker and the overflow queueing worker are tracked in `App.inFlight`,
 use the cancellable app worker context, and are drained on shutdown before
-storage closes.
+storage closes. The `/flush` batch also derives its context from the app
+worker context, so shutdown cancels slot waits and in-progress exports; a
+completed job's queue deletion uses a short non-canceled bookkeeping deadline
+and runs before `Stop` returns/storage closes.
 
 ## Birthdate
 

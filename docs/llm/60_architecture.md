@@ -216,11 +216,11 @@ tiktok_videos).
    `helpSupergroup`/`setCommands` group scope, or route destructive
    actions through inline (inline posts publicly).
 4. **Content middlewares are repost-then-delete (YT, TikTok, Instagram,
-   xpost, Spotify)**, never delete-first. A failed repost (or unconfirmed
-   `MessageID <= 0`) leaves the original intact. Spotify also keeps the
-   original whenever it did not copy the whole message (photo/album,
-   truncated/defused caption, non-URL entities/hidden link targets) and
-   never deletes on deferred `/flush` replay (contents cannot be verified).
+   xpost)**, never delete-first. A failed repost (or unconfirmed
+   `MessageID <= 0`) leaves the original intact. Spotify is add-only: it
+   NEVER deletes the original (live or `/flush`) because edits during the
+   pending upload cannot be verified through the Bot API; this also keeps
+   photos, albums, hidden link targets and formatting intact.
 5. **No third-party pings.** No user-triggered command emits
    `@handle` / `tg://user?id=` / `text_mention` for a third party;
    attribution headers render inert display names, and quoted message
@@ -292,8 +292,8 @@ captcha), `message_reaction` (membership + battle + reputation report),
 | Spotify metadata/download transient failure | `spotify.go` | oEmbed/embed network/429/5xx/missing metadata or yt-dlp transport failure -> deferred queue (`spotify`), `/flush` retries metadata+download+upload |
 | Spotify audio over 50 MiB or 4xx send refusal | `spotify.go` | catalogue decline, original kept, never queued |
 | Spotify transient send failure (transport, 429, 5xx) | `spotify.go` | deferred queue; `/flush` replays download+upload and keeps the original (contents unverifiable) |
-| Spotify original not fully copied / deferred replay | `spotify.go` | photo, album, truncation/defusing, non-url entities or hidden link targets keep the original; deferred replay never deletes |
-| Spotify temp dir failure / slot panic / shutdown | `spotify.go`, `deferred.go`, `app.go` | temp dir failure queues or declines; `withSpotifySlot` defers release; live+queue workers tracked, canceled on Stop and drained before DB close |
+| Spotify original edit / replay | `spotify.go` | original is never deleted (live or `/flush` replay): edits during the pending upload cannot be verified, and photos/albums/hidden link targets/formatting are preserved |
+| Spotify temp dir failure / slot panic / shutdown | `spotify.go`, `deferred.go`, `app.go` | temp dir failure queues or declines; `withSpotifySlot` defers release; live+queue workers and `/flush` batches use the cancellable worker context; Stop cancels slot waits/exports, drains completed queue bookkeeping before DB close |
 | xpost any failure | `xpost.go` | decline note; original kept (never deleted) |
 | YT sanitizer copy fail (any part) | `youtube_sanitizer.go` | original left intact; partial long-caption posts rolled back |
 | summarize provider fail | `summarize.go` | enqueue to deferred queue; placeholder stays |
@@ -325,12 +325,16 @@ slide/soundtrack, 4xx upload - is reported once and dropped), instagram
 -> `tryInstagramExport` (same cycle through the shared tail; a post that
 carries no video, or an upload Telegram refuses with a 4xx, is
 reported once and dropped), spotify -> `trySpotifyExport` (oEmbed/embed
-metadata -> yt-dlp audio -> `sendAudio`, original never deleted on replay;
+metadata -> yt-dlp audio -> `sendAudio`, original never deleted;
 a missing track/artist, empty search result, oversized file or 4xx refusal
 is reported once, returned as `errDeferredPermanent` so it is counted as
 dropped, and removed from the queue), summarize -> `retrySummarize` (re-runs
 `Summarize`, edits the placeholder with 25s timeout). Success ->
-`Delete(key)`. Storage: `deferred_jobs`, key `dj:<zero-padded
+`Delete(key)` (completed-job deletes use a 5s non-canceled bookkeeping
+context so shutdown cannot close storage before the entry is removed).
+The batch context derives from `App.workerContext()`, so Stop cancels slot
+waits and in-progress exports; the tracked flush worker is waited on before
+storage closes. Storage: `deferred_jobs`, key `dj:<zero-padded
 UnixNano>` (lexicographic FIFO), JSON `DeferredJob{user_id, type,
 chat_id, message_id, message_thread_id, payload, created_at}`, TTL
 48h, GC every 10 min. `message_thread_id` is optional

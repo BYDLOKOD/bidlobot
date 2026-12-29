@@ -20,11 +20,10 @@ package bot
 // transient failure (network, 429/5xx, timeout) is persisted in the
 // per-user deferred queue for /flush.
 //
-// The original is deleted only after a confirmed audio send, and only when
-// the bot reproduced the whole original (no photo/album, no lost text or
-// link targets). A deferred replay never deletes the original because the
-// message may have been edited since the snapshot; the Bot API cannot
-// verify its current contents.
+// The original message is NEVER deleted, neither live nor on deferred
+// replay: the Bot API cannot read the message back to verify that the user
+// did not edit it after the update snapshot was captured. Deleting by ID
+// could destroy the user's new text while posting the old track.
 
 import (
 	"bytes"
@@ -378,7 +377,7 @@ func spotifyReposter(a *App) th.Handler {
 	}
 }
 
-// --- Caption and deletion safety -----------------------------------------
+// --- Caption --------------------------------------------------------------
 
 // spotifyAudioCaption is the shared attribution caption plus the explicit
 // note that the audio is an unverified YouTube search result.
@@ -386,52 +385,12 @@ func spotifyAudioCaption(username, firstName, rawCaption string) string {
 	return repostCaptionWithNote(username, firstName, rawCaption, spotifyAudioNote)
 }
 
-// spotifyCallEntitiesLossless reports whether every entity on the source
-// text/caption is reproduced by the plain-text audio caption. Only plain
-// url entities whose visible text already contains the URL survive; hidden
-// text_link targets, mentions and formatting entities do not, so the
-// original must be kept in those cases.
-func spotifyEntitiesLossless(text string, entities []telego.MessageEntity) bool {
-	for _, e := range entities {
-		if e.Type != "url" {
-			return false
-		}
-		offsets, err := resolveUTF16ToByte(text, []int{e.Offset, e.Offset + e.Length})
-		if err != nil {
-			return false
-		}
-		visible := text[offsets[e.Offset]:offsets[e.Offset+e.Length]]
-		if visible == "" || visible != e.URL {
-			return false
-		}
-	}
-	return true
-}
-
-// spotifyCanDeleteOriginal reports whether deleting msg after a successful
-// audio send cannot lose content the bot did not copy: photos, albums,
-// truncated/defused captions, and any hidden/link-bearing/text entities keep
-// the original alive.
-func spotifyCanDeleteOriginal(msg *telego.Message, username, firstName, rawCaption string) bool {
-	if msg == nil || msg.MediaGroupID != "" || len(msg.Photo) > 0 || hasAttachedMedia(msg) {
-		return false
-	}
-	if repostCaptionWouldLoseText(username, firstName, rawCaption, spotifyAudioNote) {
-		return false
-	}
-	text, entities := msg.Text, msg.Entities
-	if msg.Caption != "" {
-		text, entities = msg.Caption, msg.CaptionEntities
-	}
-	return spotifyEntitiesLossless(text, entities)
-}
-
 // --- Audio upload tail ----------------------------------------------------
 
-// repostAudioTail uploads a downloaded track attributed to the sender and,
-// on a confirmed send, deletes the original only when deleteOriginal is
-// true. Outcomes and ownership bookkeeping match repostVideoTail: permanent
-// = 4xx refusal or oversized file (decline, no retry), transient = replayable
+// repostAudioTail uploads a downloaded track attributed to the sender and
+// always keeps the original (its current content cannot be verified).
+// Outcomes and ownership bookkeeping match repostVideoTail: permanent = 4xx
+// refusal or oversized file (decline, no retry), transient = replayable
 // (queue for /flush).
 func repostAudioTail(
 	ctx context.Context,
@@ -442,7 +401,6 @@ func repostAudioTail(
 	chatID int64,
 	msgID, threadID int,
 	audioPath, caption, title, performer, tag string,
-	deleteOriginal bool,
 ) (*telego.Message, repostOutcome, error) {
 	fi, err := os.Stat(audioPath)
 	if err != nil {
@@ -500,20 +458,8 @@ func repostAudioTail(
 		})
 	}
 
-	if deleteOriginal {
-		if delErr := snd.DeleteMessage(ctx, &telego.DeleteMessageParams{
-			ChatID:    telego.ChatID{ID: chatID},
-			MessageID: msgID,
-		}); delErr != nil {
-			log.Info(tag+": reposted but delete failed; original kept",
-				"chat_id", chatID, "message_id", msgID, "error", delErr)
-		}
-	} else {
-		log.Info(tag+": original kept to preserve content the bot did not copy",
-			"chat_id", chatID, "message_id", msgID)
-	}
-
-	log.Info(tag+": reposted audio", "chat_id", chatID, "message_id", msgID)
+	log.Info(tag+": reposted audio; original kept (contents cannot be verified)",
+		"chat_id", chatID, "message_id", msgID)
 	return sent, repostSent, nil
 }
 
@@ -578,9 +524,8 @@ func processSpotify(
 		rawCaption = msg.Text
 	}
 	caption := spotifyAudioCaption(msg.From.Username, msg.From.FirstName, rawCaption)
-	deleteOriginal := spotifyCanDeleteOriginal(msg, msg.From.Username, msg.From.FirstName, rawCaption)
 	_, out, tailErr := repostAudioTail(ctx, snd, log, owners, msg.From, chatID, msgID, threadID, audioPath,
-		caption, meta.Title, meta.Artist, "spotify", deleteOriginal)
+		caption, meta.Title, meta.Artist, "spotify")
 	switch out {
 	case repostPermanent:
 		log.Warn("spotify: post rejected; leaving original intact", "chat_id", chatID, "error", tailErr)
@@ -595,9 +540,9 @@ func processSpotify(
 // a queued job. Returns nil on success (caller removes it from the queue),
 // errDeferredPermanent after a permanent failure (decline sent once, job
 // dropped from the queue and counted as dropped), or a transient error that
-// keeps the job for the next /flush. The original message is never deleted
-// on replay: its contents may have been edited since the queued snapshot
-// and the Bot API cannot verify them.
+// keeps the job for the next /flush. The original message is never deleted:
+// its contents may have been edited since the queued snapshot and the Bot
+// API cannot verify them.
 func trySpotifyExport(
 	ctx context.Context,
 	snd youtubeMediaSender,
@@ -640,7 +585,7 @@ func trySpotifyExport(
 
 	owner := &telego.User{ID: userID, Username: username, FirstName: firstName}
 	_, out, tailErr := repostAudioTail(ctx, snd, log, owners, owner, chatID, msgID, threadID, audioPath,
-		spotifyAudioCaption(username, firstName, caption), meta.Title, meta.Artist, "spotify flush", false)
+		spotifyAudioCaption(username, firstName, caption), meta.Title, meta.Artist, "spotify flush")
 	if out == repostPermanent {
 		log.Info("spotify flush: permanently rejected, dropping job",
 			"chat_id", chatID, "url", url, "error", tailErr)

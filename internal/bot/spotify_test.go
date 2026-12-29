@@ -453,8 +453,8 @@ func TestProcessSpotifyDownloadsAndRepostsAudio(t *testing.T) {
 	if a.Audio.File == nil {
 		t.Error("audio upload missing file body")
 	}
-	if len(snd.Deletes) != 1 || snd.Deletes[0].ChatID.ID != msg.Chat.ID || snd.Deletes[0].MessageID != 55 {
-		t.Fatalf("deletes = %+v, want original message 55", snd.Deletes)
+	if len(snd.Deletes) != 0 {
+		t.Fatalf("Spotify must never delete the original (edit-unsafe), got deletes %+v", snd.Deletes)
 	}
 	if calls := owners.recorded(); len(calls) != 1 || calls[0] != "-1001234567890:1008:200" {
 		t.Fatalf("owner calls = %v", calls)
@@ -464,12 +464,28 @@ func TestProcessSpotifyDownloadsAndRepostsAudio(t *testing.T) {
 	}
 }
 
-func TestProcessSpotifyPreservesUncopyableOriginal(t *testing.T) {
+func TestProcessSpotifyNeverDeletesOriginal(t *testing.T) {
 	tests := []struct {
-		name       string
-		msg        func() *telego.Message
-		wantDelete bool
+		name string
+		msg  func() *telego.Message
 	}{
+		{
+			name: "plain link",
+			msg:  func() *telego.Message { return ytTestMessage(testTrackURL) },
+		},
+		{
+			name: "ordinary url entity with empty URL field (real Telegram shape)",
+			msg: func() *telego.Message {
+				text := "listen " + testTrackURL
+				m := ytTestMessage(text)
+				// Telegram supplies MessageEntity.URL only for text_link; for
+				// url the target is the visible span itself.
+				m.Entities = []telego.MessageEntity{{
+					Type: "url", Offset: utf16Len("listen "), Length: utf16Len(testTrackURL),
+				}}
+				return m
+			},
+		},
 		{
 			name: "photo caption keeps photo",
 			msg: func() *telego.Message {
@@ -515,18 +531,6 @@ func TestProcessSpotifyPreservesUncopyableOriginal(t *testing.T) {
 				return ytTestMessage("@alice " + testTrackURL)
 			},
 		},
-		{
-			name: "plain url entity whose text equals target is deletable",
-			msg: func() *telego.Message {
-				text := "listen " + testTrackURL
-				m := ytTestMessage(text)
-				m.Entities = []telego.MessageEntity{{
-					Type: "url", Offset: utf16Len("listen "), Length: utf16Len(testTrackURL), URL: testTrackURL,
-				}}
-				return m
-			},
-			wantDelete: true,
-		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -545,14 +549,61 @@ func TestProcessSpotifyPreservesUncopyableOriginal(t *testing.T) {
 			if utf16Len(snd.Audios[0].Caption) > telegoCaptionLimit {
 				t.Errorf("caption length = %d, exceeds %d", utf16Len(snd.Audios[0].Caption), telegoCaptionLimit)
 			}
-			if tt.wantDelete {
-				if len(snd.Deletes) != 1 {
-					t.Fatalf("expected original deleted once, got %+v", snd.Deletes)
-				}
-			} else if len(snd.Deletes) != 0 {
-				t.Fatalf("original must be kept when content is not fully copied, got deletes %+v", snd.Deletes)
+			if len(snd.Deletes) != 0 {
+				t.Fatalf("Spotify must never delete the original, got deletes %+v", snd.Deletes)
 			}
 		})
+	}
+}
+
+type blockingAudioSender struct {
+	recYTSender
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (b *blockingAudioSender) SendAudio(ctx context.Context, p *telego.SendAudioParams) (*telego.Message, error) {
+	b.mu.Lock()
+	b.Audios = append(b.Audios, p)
+	b.mu.Unlock()
+	close(b.entered)
+	<-b.release
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return &telego.Message{MessageID: 1008, MessageThreadID: p.MessageThreadID}, nil
+}
+
+func TestProcessSpotifyLiveEditDuringUploadKeepsOriginal(t *testing.T) {
+	audioPath := filepath.Join(t.TempDir(), "track.mp3")
+	if err := os.WriteFile(audioPath, []byte("fake mp3"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	msg := ytTestMessage("old text " + testTrackURL)
+	snd := &blockingAudioSender{entered: make(chan struct{}), release: make(chan struct{})}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		processSpotify(context.Background(), snd, slog.New(slog.DiscardHandler), nil, nil, msg, testTrackURL, audioPath)
+	}()
+	select {
+	case <-snd.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("upload did not start")
+	}
+	// The user edits the message while the audio upload is still pending.
+	msg.Text = "completely new unrelated text"
+	close(snd.release)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("processSpotify did not finish")
+	}
+	if len(snd.Audios) != 1 {
+		t.Fatalf("expected 1 SendAudio, got %d", len(snd.Audios))
+	}
+	if len(snd.Deletes) != 0 {
+		t.Fatalf("edited live message must not be deleted, got deletes %+v", snd.Deletes)
 	}
 }
 
@@ -725,11 +776,11 @@ func TestProcessSpotifySendOutcomes(t *testing.T) {
 		}
 	})
 
-	t.Run("delete failure keeps repost", func(t *testing.T) {
+	t.Run("successful send keeps original", func(t *testing.T) {
 		audioPath := newAudioFile(t)
-		snd := &recYTSender{DeleteErr: errors.New("no delete right")}
+		snd := &recYTSender{}
 		processSpotify(context.Background(), snd, slog.New(slog.DiscardHandler), nil, nil, ytTestMessage(testTrackURL), testTrackURL, audioPath)
-		if len(snd.Audios) != 1 || len(snd.Deletes) != 1 || len(snd.Messages) != 0 {
+		if len(snd.Audios) != 1 || len(snd.Deletes) != 0 || len(snd.Messages) != 0 {
 			t.Fatalf("audios=%d deletes=%d messages=%d", len(snd.Audios), len(snd.Deletes), len(snd.Messages))
 		}
 	})
@@ -1124,5 +1175,218 @@ func TestSpotifyLiveWorkerTrackedCanceledAndDrainedOnStop(t *testing.T) {
 		<-spSlot
 	default:
 		t.Fatal("spotify slot leaked after cancellation")
+	}
+}
+
+type blockingDeleteQueue struct {
+	*storage.DeferredRepo
+	deleteEntered chan struct{}
+	releaseDelete chan struct{}
+}
+
+func (q *blockingDeleteQueue) Delete(ctx context.Context, key string) error {
+	close(q.deleteEntered)
+	<-q.releaseDelete
+	return q.DeferredRepo.Delete(ctx, key)
+}
+
+func TestFlushShutdownCancelsSpotifySlotWait(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	store, err := storage.NewBoltStore(filepath.Join(t.TempDir(), "flush.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	q := storage.NewDeferredRepo(store.DB())
+	payload, _ := json.Marshal(storage.RepostPayload{
+		URL: testTrackURL, Username: "alice", FirstName: "Alice", Caption: "cap", MessageThreadID: 7,
+	})
+	if err := q.Enqueue(ctx, storage.DeferredJob{
+		UserID: 200, Type: storage.DeferredSpotify, ChatID: -1001234567890, MessageID: 42,
+		Payload: payload, CreatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	spSlot <- struct{}{}
+	defer func() { <-spSlot }()
+
+	rec := &recYTSender{}
+	a := &App{
+		sender:       multiClaimAPI{MockAPI: testutil.NewMockAPI(), rec: rec},
+		log:          discardLogger(),
+		cooldown:     newCooldown(),
+		deferredQ:    q,
+		workerCtx:    ctx,
+		workerCancel: cancel,
+	}
+	msg := telego.Message{
+		MessageID: 1,
+		Chat:      telego.Chat{ID: -1001234567890, Type: telego.ChatTypeSupergroup},
+		From:      &telego.User{ID: 200},
+	}
+	if err := a.handleFlush(nil, msg); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond) // let the flush worker block on spSlot
+	done := make(chan struct{})
+	go func() {
+		a.Stop()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Stop did not cancel a /flush waiting for the Spotify slot")
+	}
+	if len(rec.Audios) != 0 || len(rec.Deletes) != 0 {
+		t.Fatalf("canceled slot wait must not export/delete: audios=%d deletes=%d", len(rec.Audios), len(rec.Deletes))
+	}
+	rem, err := q.ListByUser(context.Background(), 200)
+	if err != nil || len(rem) != 1 {
+		t.Fatalf("job waiting for slot must remain queued after shutdown: %d, err=%v", len(rem), err)
+	}
+}
+
+func TestFlushShutdownCancelsSpotifyExport(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	started := make(chan struct{})
+	origLookup, origDownload := spotifyLookup, spotifyDownload
+	spotifyLookup = func(lctx context.Context, _ string) (spotifyMeta, error) {
+		close(started)
+		<-lctx.Done()
+		return spotifyMeta{}, lctx.Err()
+	}
+	spotifyDownload = func(context.Context, spotifyMeta, string) (string, error) {
+		t.Error("download must not run after shutdown cancellation")
+		return "", errors.New("unexpected")
+	}
+	defer func() { spotifyLookup, spotifyDownload = origLookup, origDownload }()
+
+	store, err := storage.NewBoltStore(filepath.Join(t.TempDir(), "flush.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	q := storage.NewDeferredRepo(store.DB())
+	payload, _ := json.Marshal(storage.RepostPayload{
+		URL: testTrackURL, Username: "alice", FirstName: "Alice", Caption: "cap", MessageThreadID: 7,
+	})
+	if err := q.Enqueue(ctx, storage.DeferredJob{
+		UserID: 200, Type: storage.DeferredSpotify, ChatID: -1001234567890, MessageID: 42,
+		Payload: payload, CreatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rec := &recYTSender{}
+	a := &App{
+		sender:       multiClaimAPI{MockAPI: testutil.NewMockAPI(), rec: rec},
+		log:          discardLogger(),
+		cooldown:     newCooldown(),
+		deferredQ:    q,
+		workerCtx:    ctx,
+		workerCancel: cancel,
+	}
+	msg := telego.Message{
+		MessageID: 1,
+		Chat:      telego.Chat{ID: -1001234567890, Type: telego.ChatTypeSupergroup},
+		From:      &telego.User{ID: 200},
+	}
+	if err := a.handleFlush(nil, msg); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("flush export did not start")
+	}
+	done := make(chan struct{})
+	go func() {
+		a.Stop()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Stop did not cancel the running Spotify export")
+	}
+	if len(rec.Audios) != 0 || len(rec.Deletes) != 0 {
+		t.Fatalf("canceled export must not send/delete: audios=%d deletes=%d", len(rec.Audios), len(rec.Deletes))
+	}
+	rem, err := q.ListByUser(context.Background(), 200)
+	if err != nil || len(rem) != 1 {
+		t.Fatalf("canceled export job must remain queued: %d, err=%v", len(rem), err)
+	}
+}
+
+func TestFlushCompletedJobBookkeepingFinishesBeforeStop(t *testing.T) {
+	stubSpotifySeams(t, spotifyMeta{Title: "Song", Artist: "Artist"}, nil, nil, []byte("fake mp3"))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	store, err := storage.NewBoltStore(filepath.Join(t.TempDir(), "flush.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	repo := storage.NewDeferredRepo(store.DB())
+	payload, _ := json.Marshal(storage.RepostPayload{
+		URL: testTrackURL, Username: "alice", FirstName: "Alice", Caption: "cap", MessageThreadID: 7,
+	})
+	if err := repo.Enqueue(ctx, storage.DeferredJob{
+		UserID: 200, Type: storage.DeferredSpotify, ChatID: -1001234567890, MessageID: 42,
+		Payload: payload, CreatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	q := &blockingDeleteQueue{
+		DeferredRepo:  repo,
+		deleteEntered: make(chan struct{}),
+		releaseDelete: make(chan struct{}),
+	}
+	rec := &recYTSender{}
+	a := &App{
+		sender:       multiClaimAPI{MockAPI: testutil.NewMockAPI(), rec: rec},
+		log:          discardLogger(),
+		cooldown:     newCooldown(),
+		deferredQ:    q,
+		workerCtx:    ctx,
+		workerCancel: cancel,
+	}
+	msg := telego.Message{
+		MessageID: 1,
+		Chat:      telego.Chat{ID: -1001234567890, Type: telego.ChatTypeSupergroup},
+		From:      &telego.User{ID: 200},
+	}
+	if err := a.handleFlush(nil, msg); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-q.deleteEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("flush did not reach queue delete after successful upload")
+	}
+	done := make(chan struct{})
+	go func() {
+		a.Stop()
+		close(done)
+	}()
+	select {
+	case <-done:
+		t.Fatal("Stop returned before completed job queue bookkeeping finished")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(q.releaseDelete)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Stop did not finish after queue bookkeeping completed")
+	}
+	rem, err := repo.ListByUser(context.Background(), 200)
+	if err != nil || len(rem) != 0 {
+		t.Fatalf("completed job must be removed before storage closes: %d, err=%v", len(rem), err)
+	}
+	if len(rec.Audios) != 1 || len(rec.Deletes) != 0 {
+		t.Fatalf("audios=%d deletes=%d, want 1 audio and no source deletion", len(rec.Audios), len(rec.Deletes))
 	}
 }

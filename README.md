@@ -49,7 +49,7 @@ flowchart LR
     OBS --> DB
 ```
 
-- **Repost-then-delete:** originals are deleted only after a confirmed Telegram send (`MessageID > 0`); any failure leaves the original intact.
+- **Repost-then-delete:** originals are deleted only after a confirmed Telegram send (`MessageID > 0`); any failure leaves the original intact. Spotify is add-only and never deletes the original (edits during upload cannot be verified).
 - **SSRF & subprocess hardening:** outbound media HTTP clients block loopback/private/link-local/CGNAT IPs in `DialContext` and validate HTTPS/allowlists on every redirect hop; `omp`, `yt-dlp`, and `ffprobe` run in isolated process groups (`Setpgid`) with hard timeouts and stripped secrets.
 - **Forum topics:** reposts, declines, `/summarize`, `/flush`, and cooldown notices preserve `MessageThreadID`.
 
@@ -58,15 +58,15 @@ bot read the track's public Spotify metadata (oEmbed title plus the embed
 page's artist list), download the best matching audio as mp3 through `yt-dlp`
 + `ffmpeg`, and post it as an attributed Telegram audio message in the same
 topic with an explicit note that the file is an unverified YouTube search
-match, not a Spotify recording. The original is deleted only after a
-confirmed send and only when the bot copied the whole original (plain text or
-URL-only, no photo, album, truncation, hidden link targets or formatting);
-otherwise it stays. Deferred `/flush` replays never delete the original.
-Permanent failures (missing track/artist, empty search, over 50 MiB, 4xx
-refusal) get one decline note and are counted as dropped; transient failures
-are queued for `/flush`. Spotify streams are DRM-protected, so no Spotify
-credentials or raw Spotify audio are used — the audio comes from the same
-`yt-dlp` ladder as TikTok and Instagram.
+match, not a Spotify recording. The original message is never deleted (live
+or `/flush` replay) because the user may edit it while the upload is pending
+and the Bot API cannot verify its current contents; this also keeps photos,
+albums, hidden link targets and formatting intact. Permanent failures
+(missing track/artist, empty search, over 50 MiB, 4xx refusal) get one
+decline note and are counted as dropped; transient failures are queued for
+`/flush`. Spotify streams are DRM-protected, so no Spotify credentials or raw
+Spotify audio are used — the audio comes from the same `yt-dlp` ladder as
+TikTok and Instagram.
 
 ---
 

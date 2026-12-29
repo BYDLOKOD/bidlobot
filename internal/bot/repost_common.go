@@ -403,26 +403,6 @@ func repostCaptionWithNote(username, firstName, rawCaption, note string) string 
 	return header + "\n" + html.EscapeString(trimmed) + escapedNote
 }
 
-// repostCaptionWouldLoseText reports whether repostCaptionWithNote would
-// truncate or alter rawCaption (defusing an @mention counts as altering:
-// the original text would no longer be reproduced verbatim).
-func repostCaptionWouldLoseText(username, firstName, rawCaption, note string) bool {
-	if rawCaption == "" {
-		return false
-	}
-	defused := shared.DefuseMentions(rawCaption)
-	if defused != rawCaption {
-		return true
-	}
-	display := shared.UserDisplay(username, firstName)
-	header := strings.Replace(msgRepostHeader, "%s", display, 1)
-	rem := telegoCaptionLimit - utf16Len(header) - 1 - utf16Len(html.EscapeString(note))
-	if rem <= 0 {
-		return true
-	}
-	return truncateHTMLPlain(defused, rem) != rawCaption
-}
-
 // limitedBuffer captures at most max bytes of subprocess output so a noisy
 // yt-dlp run can never cause unbounded memory growth.
 type limitedBuffer struct {
