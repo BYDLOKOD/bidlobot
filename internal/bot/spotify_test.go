@@ -68,6 +68,90 @@ func TestSpotifyLinks(t *testing.T) {
 	}
 }
 
+func TestSpotifyEntityLinks(t *testing.T) {
+	const (
+		note   = "\U0001F3B6"
+		nested = "https://example.org/?next=" + testTrackURL
+	)
+	for _, tc := range []struct {
+		name    string
+		text    string
+		caption bool
+		entity  telego.MessageEntity
+		want    string
+	}{
+		{
+			name:   "URL immediately after a surrogate pair",
+			text:   note + testTrackURL,
+			entity: telego.MessageEntity{Type: "url", Offset: 2, Length: len(testTrackURL)},
+			want:   testTrackID,
+		},
+		{
+			name:    "caption URL between punctuation and prose",
+			text:    "Play:" + testTrackURL + ",please",
+			caption: true,
+			entity:  telego.MessageEntity{Type: "url", Offset: len("Play:"), Length: len(testTrackURL)},
+			want:    testTrackID,
+		},
+		{
+			name:   "hidden track target",
+			text:   "Try this song",
+			entity: telego.MessageEntity{Type: "text_link", Offset: 4, Length: len("this song"), URL: testTrackURL},
+			want:   testTrackID,
+		},
+		{
+			name:   "track label points elsewhere",
+			text:   testTrackURL,
+			entity: telego.MessageEntity{Type: "text_link", Length: len(testTrackURL), URL: "https://example.org"},
+		},
+		{
+			name:   "scheme-less track outside unrelated link",
+			text:   "More at open.spotify.com/track/" + testTrackID,
+			entity: telego.MessageEntity{Type: "text_link", Length: len("More"), URL: "https://example.org"},
+			want:   testTrackID,
+		},
+		{
+			name:   "URL starts inside surrogate pair",
+			text:   note + testTrackURL,
+			entity: telego.MessageEntity{Type: "url", Offset: 1, Length: 1 + len(testTrackURL)},
+		},
+		{
+			name:   "hidden link starts inside surrogate pair",
+			text:   note,
+			entity: telego.MessageEntity{Type: "text_link", Offset: 1, Length: 1, URL: testTrackURL},
+		},
+		{
+			name:   "track nested in another URL",
+			text:   nested,
+			entity: telego.MessageEntity{Type: "url", Length: len(nested)},
+		},
+		{
+			name:   "inline code",
+			text:   testTrackURL,
+			entity: telego.MessageEntity{Type: "code", Length: len(testTrackURL)},
+		},
+		{
+			name:   "preformatted block",
+			text:   testTrackURL,
+			entity: telego.MessageEntity{Type: "pre", Length: len(testTrackURL)},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			msg := ytTestMessage("")
+			if tc.caption {
+				msg.Caption = tc.text
+				msg.CaptionEntities = []telego.MessageEntity{tc.entity}
+			} else {
+				msg.Text = tc.text
+				msg.Entities = []telego.MessageEntity{tc.entity}
+			}
+			if got := spotifyTrack(msg); got != tc.want {
+				t.Errorf("track = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestSpotifyDecision(t *testing.T) {
 	tests := []struct {
 		name string

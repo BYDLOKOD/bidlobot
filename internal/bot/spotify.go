@@ -40,6 +40,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/mymmrac/telego"
 	th "github.com/mymmrac/telego/telegohandler"
@@ -95,27 +96,92 @@ func spotifyTrack(msg *telego.Message) string {
 		// Uploaded audio is shared media, not a request to re-download it.
 		return ""
 	}
-	for _, entities := range [][]telego.MessageEntity{msg.Entities, msg.CaptionEntities} {
-		for _, e := range entities {
-			if e.Type == "url" || e.Type == "text_link" {
-				if id := spotifyTrackID(e.URL); id != "" {
-					return id
-				}
+	if id := spotifyTrackInText(msg.Text, msg.Entities); id != "" {
+		return id
+	}
+	return spotifyTrackInText(msg.Caption, msg.CaptionEntities)
+}
+
+func spotifyTrackInText(text string, entities []telego.MessageEntity) string {
+	var target string
+	for _, e := range entities {
+		if e.Type == "text_link" {
+			target = spotifyTrackID(e.URL)
+			if target != "" {
+				break
 			}
 		}
 	}
-	for _, s := range []string{msg.Text, msg.Caption} {
-		if !strings.Contains(strings.ToLower(s), "open.spotify.com/") {
+	if target == "" && !strings.Contains(text, "/track/") {
+		return ""
+	}
+
+	spans, ok := spotifyEntitySpans(text, entities)
+	if !ok {
+		return ""
+	}
+	if target != "" {
+		return target
+	}
+	for i, sp := range spans {
+		if entities[i].Type != "url" || overlapsAny(sp, spans[:i]) || overlapsAny(sp, spans[i+1:]) {
 			continue
 		}
-		for _, word := range strings.Fields(s) {
-			word = strings.TrimLeft(word, "([{<«\"'")
-			if id := spotifyTrackID(strings.TrimRight(word, ")]}>»\"'"+trailingPunct)); id != "" {
-				return id
+		if id := spotifyTrackID(text[sp.start:sp.end]); id != "" {
+			return id
+		}
+	}
+
+	// Keep whole words so an entity boundary cannot split a foreign URL
+	// into a seemingly valid Spotify link.
+	cursor := 0
+	for word := range strings.FieldsSeq(text) {
+		if len(spans) != 0 {
+			start := cursor + strings.Index(text[cursor:], word)
+			cursor = start + len(word)
+			if overlapsAny(offsetSpan{start, cursor}, spans) {
+				continue
 			}
+		}
+		word = strings.TrimLeft(word, "([{<«\"'")
+		if id := spotifyTrackID(strings.TrimRight(word, ")]}>»\"'"+trailingPunct)); id != "" {
+			return id
 		}
 	}
 	return ""
+}
+
+// Telegram supplies UTF-16 ranges, not targets, for visible URL entities.
+// Reserve their entire spans, link labels and code from the word fallback.
+func spotifyEntitySpans(text string, entities []telego.MessageEntity) ([]offsetSpan, bool) {
+	var offsets []int
+	for i, e := range entities {
+		switch e.Type {
+		case "url", "text_link", "code", "pre":
+			if e.Offset < 0 || e.Length <= 0 || e.Length > len(text)-e.Offset {
+				return nil, false
+			}
+			if offsets == nil {
+				offsets = make([]int, 2*len(entities))
+			}
+			offsets[2*i], offsets[2*i+1] = e.Offset, e.Offset+e.Length
+		}
+	}
+	if offsets == nil {
+		return nil, true
+	}
+	if !utf8.ValidString(text) {
+		return nil, false
+	}
+	bounds, err := resolveUTF16ToByte(text, offsets)
+	if err != nil {
+		return nil, false
+	}
+	spans := make([]offsetSpan, len(entities))
+	for i := range spans {
+		spans[i] = offsetSpan{bounds[offsets[2*i]], bounds[offsets[2*i+1]]}
+	}
+	return spans, true
 }
 
 // spotifyDecision is the pure gate mirroring the TikTok/Instagram one.
