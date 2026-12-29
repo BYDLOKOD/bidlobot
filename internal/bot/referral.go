@@ -83,6 +83,8 @@ const (
 // confirmation. Tokens are 16-hex, actor/chat/prompt-locked, expire
 // after referralInteractionTTL, and prune lazily on access.
 type referralInteraction struct {
+	mu          sync.Mutex
+	closed      bool
 	token       string
 	kind        interactionKind
 	state       interactionState
@@ -189,15 +191,15 @@ func renderReferralList(groups []referral.Group) []string {
 		}
 	}
 	for _, g := range groups {
-		heading := "<b>" + html.EscapeString(g.Service.Name) + "</b>\n"
+		heading := "<b>" + html.EscapeString(shared.DefuseMentions(g.Service.Name)) + "</b>\n"
 		effect := ""
 		if strings.TrimSpace(g.Service.Effect) != "" {
-			effect = "<i>" + html.EscapeString(strings.TrimSpace(g.Service.Effect)) + "</i>\n"
+			effect = "<i>" + html.EscapeString(shared.DefuseMentions(strings.TrimSpace(g.Service.Effect))) + "</i>\n"
 		}
 		headingWritten := false
 		for _, ref := range g.Referrals {
 			entry := fmt.Sprintf("<code>#%d</code> · <a href=\"%s\">%s</a>\n",
-				ref.ID, html.EscapeString(ref.URL), html.EscapeString(ref.OwnerDisplay))
+				ref.ID, html.EscapeString(ref.URL), html.EscapeString(shared.DefuseMentions(ref.OwnerDisplay)))
 			// Force-flush if appending entry (with heading repeat)
 			// would overflow.
 			piece := entry
@@ -310,7 +312,7 @@ func renderPicker(services []referral.Service, it *referralInteraction) (string,
 		rows = append(rows, []telego.InlineKeyboardButton{
 			{
 				Text:         pickerLabel(svc),
-				CallbackData: fmt.Sprintf("%s%d:%s", rfSelect, i, it.token),
+				CallbackData: fmt.Sprintf("%s%d:%s", rfSelect, svc.ID, it.token),
 			},
 		})
 	}
@@ -391,7 +393,7 @@ func (h *ReferralHandler) HandleReport(_ *th.Context, msg telego.Message) error 
 		}
 	}
 	text := fmt.Sprintf("удалить рефку #%d?\n%s\n%s — %s",
-		ref.ID, html.EscapeString(serviceName), html.EscapeString(ref.OwnerDisplay), html.EscapeString(ref.URL))
+		ref.ID, html.EscapeString(shared.DefuseMentions(serviceName)), html.EscapeString(shared.DefuseMentions(ref.OwnerDisplay)), html.EscapeString(ref.URL))
 	token := newToken()
 	it := &referralInteraction{
 		token:       token,
@@ -483,7 +485,13 @@ func (h *ReferralHandler) dispatchCallback(query telego.CallbackQuery) string {
 		return ""
 	}
 	it := h.getInteraction(token)
-	if it == nil || time.Now().After(it.expiresAt) {
+	if it == nil {
+		h.dropInteraction(token)
+		return "эта кнопка уже устала... запусти команду заново."
+	}
+	it.mu.Lock()
+	defer it.mu.Unlock()
+	if it.closed || time.Now().After(it.expiresAt) {
 		h.dropInteraction(token)
 		return "эта кнопка уже устала... запусти команду заново."
 	}
@@ -493,16 +501,34 @@ func (h *ReferralHandler) dispatchCallback(query telego.CallbackQuery) string {
 
 	switch {
 	case strings.HasPrefix(data, rfPage):
+		if it.kind != kindRegistration || it.state != statePicker {
+			return "эта кнопка уже устала... запусти команду заново."
+		}
 		return h.cbPage(query, it, data)
 	case strings.HasPrefix(data, rfSelect):
+		if it.kind != kindRegistration || it.state != statePicker {
+			return "эта кнопка уже устала... запусти команду заново."
+		}
 		return h.cbSelect(query, it, data)
 	case strings.HasPrefix(data, rfNew):
+		if it.kind != kindRegistration || it.state != statePicker {
+			return "эта кнопка уже устала... запусти команду заново."
+		}
 		return h.cbNew(query, it)
 	case strings.HasPrefix(data, rfMatch):
+		if it.kind != kindRegistration || it.state != stateAwaitChoice {
+			return "эта кнопка уже устала... запусти команду заново."
+		}
 		return h.cbMatch(query, it, data)
 	case strings.HasPrefix(data, rfCreate):
+		if it.kind != kindRegistration || it.state != stateAwaitChoice {
+			return "эта кнопка уже устала... запусти команду заново."
+		}
 		return h.cbCreate(query, it)
 	case strings.HasPrefix(data, rfDeleteBad), strings.HasPrefix(data, rfDeleteScam):
+		if it.kind != kindModeration || it.state != stateModeration {
+			return "эта кнопка уже устала... запусти команду заново."
+		}
 		return h.cbDelete(query, it, data)
 	case strings.HasPrefix(data, rfCancel):
 		return h.cbCancel(query, it)
@@ -536,30 +562,36 @@ func (h *ReferralHandler) cbSelect(query telego.CallbackQuery, it *referralInter
 	if len(parts) != 2 || parts[1] != it.token {
 		return ""
 	}
-	idx, err := strconv.Atoi(parts[0])
-	if err != nil || idx < 0 {
+	svcID, err := strconv.ParseUint(parts[0], 10, 64)
+	if err != nil || svcID == 0 {
 		return ""
 	}
 	groups, err := h.store.List(context.Background(), storage.AbsChatID(it.chatID))
 	if err != nil {
 		return "что-то сломалось..."
 	}
-	services := groupServices(groups)
-	if idx >= len(services) {
+	var chosen *referral.Service
+	for i := range groups {
+		if groups[i].Service.ID == svcID {
+			svc := groups[i].Service
+			chosen = &svc
+			break
+		}
+	}
+	if chosen == nil {
 		return "этого сервиса уже нет... запусти /refreg ещё раз."
 	}
-	svc := services[idx]
-	it.selectedServiceID = svc.ID
+	it.selectedServiceID = chosen.ID
 	it.state = stateAwaitURL
-	h.editPrompt(it, existingServicePrompt(svc), cancelKeyboard(it.token))
+	h.editPrompt(it, existingServicePrompt(*chosen), cancelKeyboard(it.token))
 	return ""
 }
 
 func existingServicePrompt(svc referral.Service) string {
 	var b strings.Builder
-	b.WriteString("<b>" + html.EscapeString(strings.TrimSpace(svc.Name)) + "</b>\n")
+	b.WriteString("<b>" + html.EscapeString(shared.DefuseMentions(strings.TrimSpace(svc.Name))) + "</b>\n")
 	if strings.TrimSpace(svc.Effect) != "" {
-		b.WriteString("<i>" + html.EscapeString(strings.TrimSpace(svc.Effect)) + "</i>\n")
+		b.WriteString("<i>" + html.EscapeString(shared.DefuseMentions(strings.TrimSpace(svc.Effect))) + "</i>\n")
 	}
 	b.WriteString("ответь на это сообщение одной https-ссылкой.")
 	return b.String()
@@ -613,9 +645,10 @@ func (h *ReferralHandler) commitWithService(it *referralInteraction, serviceID u
 	if err != nil {
 		return h.handleCreateError(it, err, from)
 	}
+	it.closed = true
 	h.dropInteraction(it.token)
 	h.editPrompt(it,
-		fmt.Sprintf("Рефка #%d сохранена в %s.", storedRef.ID, html.EscapeString(storedSvc.Name)),
+		fmt.Sprintf("Рефка #%d сохранена в %s.", storedRef.ID, html.EscapeString(shared.DefuseMentions(storedSvc.Name))),
 		emptyKeyboard())
 	return ""
 }
@@ -678,6 +711,7 @@ func (h *ReferralHandler) cbDelete(query telego.CallbackQuery, it *referralInter
 		h.log.Warn("referral delete failed", "error", err, "chat_id", it.chatID)
 		return "что-то сломалось... рефка не удалена."
 	}
+	it.closed = true
 	h.dropInteraction(it.token)
 	h.editPrompt(it,
 		fmt.Sprintf("Рефка #%d удалена: %s.", it.reportID, reason),
@@ -686,6 +720,7 @@ func (h *ReferralHandler) cbDelete(query telego.CallbackQuery, it *referralInter
 }
 
 func (h *ReferralHandler) cbCancel(query telego.CallbackQuery, it *referralInteraction) string {
+	it.closed = true
 	h.dropInteraction(it.token)
 	h.editPrompt(it, "отменено... как обычно.", emptyKeyboard())
 	return ""
@@ -731,9 +766,9 @@ func choicePrompt(matches []referral.Match, token string) (string, *telego.Inlin
 		var b strings.Builder
 		existing := matches[0].Service
 		b.WriteString(" такой сервис уже есть:\n")
-		b.WriteString("<b>" + html.EscapeString(strings.TrimSpace(existing.Name)) + "</b>\n")
+		b.WriteString("<b>" + html.EscapeString(shared.DefuseMentions(strings.TrimSpace(existing.Name))) + "</b>\n")
 		if strings.TrimSpace(existing.Effect) != "" {
-			b.WriteString("<i>" + html.EscapeString(strings.TrimSpace(existing.Effect)) + "</i>\n")
+			b.WriteString("<i>" + html.EscapeString(shared.DefuseMentions(strings.TrimSpace(existing.Effect))) + "</i>\n")
 		}
 		b.WriteString("выбери его, чтобы добавить свою рефку, или отмени.")
 		return b.String(), &telego.InlineKeyboardMarkup{InlineKeyboard: rows}
@@ -768,11 +803,17 @@ func (h *ReferralHandler) RegistrationInputPredicate() th.Predicate {
 
 // HandleRegistrationInput consumes one reply to an active prompt.
 func (h *ReferralHandler) HandleRegistrationInput(_ *th.Context, msg telego.Message) error {
-	if msg.From == nil {
+	if msg.From == nil || msg.ReplyToMessage == nil {
 		return nil
 	}
 	it := h.findAwaiting(msg.From.ID, msg.Chat.ID, msg.ReplyToMessage.MessageID)
 	if it == nil {
+		return nil
+	}
+	it.mu.Lock()
+	defer it.mu.Unlock()
+	if it.closed || time.Now().After(it.expiresAt) {
+		h.dropInteraction(it.token)
 		return nil
 	}
 	switch it.state {
@@ -804,9 +845,10 @@ func (h *ReferralHandler) handleURLReply(it *referralInteraction, msg telego.Mes
 		}
 		return nil
 	}
+	it.closed = true
 	h.dropInteraction(it.token)
 	h.editPrompt(it,
-		fmt.Sprintf("Рефка #%d сохранена в %s.", storedRef.ID, html.EscapeString(storedSvc.Name)),
+		fmt.Sprintf("Рефка #%d сохранена в %s.", storedRef.ID, html.EscapeString(shared.DefuseMentions(storedSvc.Name))),
 		emptyKeyboard())
 	return nil
 }
@@ -885,9 +927,10 @@ func (h *ReferralHandler) commitNewDraftWithService(it *referralInteraction, msg
 		}
 		return nil
 	}
+	it.closed = true
 	h.dropInteraction(it.token)
 	h.editPrompt(it,
-		fmt.Sprintf("Рефка #%d сохранена в %s.", storedRef.ID, html.EscapeString(storedSvc.Name)),
+		fmt.Sprintf("Рефка #%d сохранена в %s.", storedRef.ID, html.EscapeString(shared.DefuseMentions(storedSvc.Name))),
 		emptyKeyboard())
 	return nil
 }
@@ -897,17 +940,24 @@ func (h *ReferralHandler) commitNewDraftWithService(it *referralInteraction, msg
 // ---------------------------------------------------------------------------
 
 func (h *ReferralHandler) putInteraction(it *referralInteraction) {
+	var replaced *referralInteraction
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	h.pruneLocked()
 	if it.kind == kindRegistration {
 		key := actorChatKey{userID: it.actorUserID, chatID: it.chatID}
 		if old, ok := h.byActorChat[key]; ok {
+			replaced = h.byToken[old]
 			delete(h.byToken, old)
 		}
 		h.byActorChat[key] = it.token
 	}
 	h.byToken[it.token] = it
+	h.mu.Unlock()
+	if replaced != nil && replaced != it {
+		replaced.mu.Lock()
+		replaced.closed = true
+		replaced.mu.Unlock()
+	}
 }
 
 func (h *ReferralHandler) getInteraction(token string) *referralInteraction {
@@ -934,18 +984,23 @@ func (h *ReferralHandler) dropInteraction(token string) {
 // reply from userID in chatID to promptMsgID, or nil.
 func (h *ReferralHandler) findAwaiting(userID, chatID int64, promptMsgID int) *referralInteraction {
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	h.pruneLocked()
 	key := actorChatKey{userID: userID, chatID: chatID}
 	token, ok := h.byActorChat[key]
-	if !ok {
+	var it *referralInteraction
+	if ok {
+		it = h.byToken[token]
+	}
+	h.mu.Unlock()
+	if it == nil {
 		return nil
 	}
-	it := h.byToken[token]
-	if it == nil || it.promptMsgID != promptMsgID {
+	it.mu.Lock()
+	defer it.mu.Unlock()
+	if it.closed || it.promptMsgID != promptMsgID {
 		return nil
 	}
-	if it.state != stateAwaitURL && it.state != stateAwaitNew && it.state != stateAwaitChoice {
+	if it.state != stateAwaitURL && it.state != stateAwaitNew {
 		return nil
 	}
 	return it
@@ -1042,15 +1097,19 @@ func effectCompatible(submitted, persisted string) bool {
 	return strings.EqualFold(submitted, persisted)
 }
 
+// ownerDisplay stores plain (unescaped) inert display text so callers
+// that render HTML can call html.EscapeString once without double-escaping.
 func ownerDisplay(from *telego.User) string {
 	if from == nil {
 		return ""
 	}
-	display := shared.UserDisplay(from.Username, from.FirstName)
-	if display == "" {
-		return strconv.FormatInt(from.ID, 10)
+	if u := strings.TrimPrefix(strings.TrimSpace(from.Username), "@"); u != "" {
+		return shared.DefuseMentions(u)
 	}
-	return display
+	if fn := strings.TrimSpace(from.FirstName); fn != "" {
+		return shared.DefuseMentions(fn)
+	}
+	return strconv.FormatInt(from.ID, 10)
 }
 
 func newToken() string {

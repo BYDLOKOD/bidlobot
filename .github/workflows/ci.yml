@@ -34,14 +34,15 @@ jobs:
     steps:
       - name: checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          fetch-depth: 0 # gitleaks needs full history
 
       - name: setup go
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version: '1.26'
           cache: true
+
+      - name: gofmt
+        run: test -z "$(gofmt -l cmd/ internal/)"
 
       - name: go vet
         run: go vet ./...
@@ -51,6 +52,9 @@ jobs:
 
       - name: go build
         run: go build ./...
+
+      - name: validate docs
+        run: bash docs/llm/validate.sh
 
       - name: upload coverage
         if: always()
@@ -67,7 +71,7 @@ jobs:
     needs: test
     steps:
       - name: checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: setup buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3

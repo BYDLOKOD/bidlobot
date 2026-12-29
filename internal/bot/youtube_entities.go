@@ -172,10 +172,11 @@ func SanitizeMessageText(text string, entities []telego.MessageEntity) (string, 
 		b1[i] = bounds[entities[i].Offset+entities[i].Length]
 	}
 
-	// text_link anchor spans are never scanned as URLs.
+	// text_link anchor spans plus code/pre spans are never scanned as URLs.
 	var anchors []offsetSpan
 	for i := range entities {
-		if entities[i].Type == "text_link" {
+		switch entities[i].Type {
+		case "text_link", "code", "pre":
 			anchors = append(anchors, offsetSpan{b0[i], b1[i]})
 		}
 	}
@@ -208,8 +209,11 @@ func SanitizeMessageText(text string, entities []telego.MessageEntity) (string, 
 			}
 		}
 	}
-	for _, loc := range urlScanRe.FindAllStringIndex(text, -1) {
-		start, core := loc[0], loc[1]
+	for _, loc := range urlScanRe.FindAllStringSubmatchIndex(text, -1) {
+		if len(loc) < 4 || loc[2] < 0 || loc[3] < 0 {
+			continue
+		}
+		start, core := loc[2], loc[3]
 		for core > start && strings.IndexByte(trailingPunct, text[core-1]) >= 0 {
 			core--
 		}

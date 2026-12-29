@@ -320,3 +320,121 @@ func TestBufferConcurrentAdd(t *testing.T) {
 		t.Fatalf("concurrent add lost updates: %d", meta.TotalMsgs)
 	}
 }
+
+func TestBufferRunFinalFlushOnCancelledContextAndStop(t *testing.T) {
+	st := newMemStore()
+	b := NewBuffer(st, testLogger())
+	ctx, cancel := context.WithCancel(context.Background())
+	b.Run(ctx, time.Hour)
+	b.Add(sample(100, 1, "2026-04", 12))
+	cancel()
+	b.Stop()
+
+	meta, users, err := st.GetMonth(context.Background(), 100, "2026-04")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if meta == nil || meta.TotalMsgs != 1 || len(users) != 1 {
+		t.Fatalf("final flush on cancelled ctx lost data: meta=%+v users=%+v", meta, users)
+	}
+}
+
+type blockingMonthStore struct {
+	*memStore
+	flushEntered chan struct{}
+	flushRelease chan struct{}
+	flushOnce    sync.Once
+
+	liveStarted chan struct{}
+	liveRelease chan struct{}
+	liveDone    bool
+	liveMu      sync.Mutex
+}
+
+func (s *blockingMonthStore) Flush(ctx context.Context, batch map[FlushKey]*FlushDelta) error {
+	if s.flushEntered != nil {
+		s.flushOnce.Do(func() {
+			close(s.flushEntered)
+			<-s.flushRelease
+		})
+	}
+	return s.memStore.Flush(ctx, batch)
+}
+
+func (s *blockingMonthStore) SetLiveTrackStart(ctx context.Context, chat int64, ts time.Time) error {
+	if s.liveStarted != nil {
+		close(s.liveStarted)
+		<-s.liveRelease
+		s.liveMu.Lock()
+		s.liveDone = true
+		s.liveMu.Unlock()
+	}
+	return s.memStore.SetLiveTrackStart(ctx, chat, ts)
+}
+
+func TestBufferGetMergedMonthDuringFlushNoDrop(t *testing.T) {
+	bs := &blockingMonthStore{
+		memStore:     newMemStore(),
+		flushEntered: make(chan struct{}),
+		flushRelease: make(chan struct{}),
+	}
+	b := NewBuffer(bs, testLogger())
+	b.Add(sample(100, 1, "2026-04", 15))
+	// Wait for eager SetLiveTrackStart to finish before flush test.
+	waitForLiveTrackStart(t, bs.memStore, 100, sample(100, 1, "2026-04", 15).TS)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		b.Flush()
+	}()
+	<-bs.flushEntered
+
+	gotCh := make(chan int64, 1)
+	go func() {
+		meta, _, err := b.GetMergedMonth(context.Background(), 100, "2026-04")
+		if err != nil {
+			gotCh <- -1
+			return
+		}
+		gotCh <- meta.TotalMsgs
+	}()
+	time.Sleep(15 * time.Millisecond)
+	close(bs.flushRelease)
+	<-done
+
+	if cnt := <-gotCh; cnt != 1 {
+		t.Fatalf("GetMergedMonth during flush returned %d, want 1", cnt)
+	}
+}
+
+func TestBufferStopWaitsForEagerLiveTrackStart(t *testing.T) {
+	bs := &blockingMonthStore{
+		memStore:    newMemStore(),
+		liveStarted: make(chan struct{}),
+		liveRelease: make(chan struct{}),
+	}
+	b := NewBuffer(bs, testLogger())
+	b.Add(sample(100, 1, "2026-04", 15))
+	<-bs.liveStarted
+
+	stopDone := make(chan struct{})
+	go func() {
+		defer close(stopDone)
+		b.Stop()
+	}()
+	select {
+	case <-stopDone:
+		t.Fatal("Stop returned before eager SetLiveTrackStart goroutine finished")
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(bs.liveRelease)
+	<-stopDone
+
+	bs.liveMu.Lock()
+	finished := bs.liveDone
+	bs.liveMu.Unlock()
+	if !finished {
+		t.Fatal("expected SetLiveTrackStart to have completed before Stop returned")
+	}
+}

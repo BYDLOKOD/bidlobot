@@ -251,3 +251,29 @@ func TestIsAllowedEmoji(t *testing.T) {
 		t.Error("empty should not be allowed")
 	}
 }
+
+func TestConcurrentSubmitRollPreservesMaximum(t *testing.T) {
+	store := newMemStore()
+	svc := NewService(store, nil)
+	ctx := context.Background()
+
+	var wg sync.WaitGroup
+	for i := 1; i <= 6; i++ {
+		for rep := 0; rep < 10; rep++ {
+			wg.Add(1)
+			go func(val int, uid int64) {
+				defer wg.Done()
+				_, _ = svc.SubmitRoll(ctx, 1000, DefaultEmoji, val, uid, "u", "U", time.Now())
+			}(i, int64(100+i))
+		}
+	}
+	wg.Wait()
+
+	top, err := svc.Top(ctx, 1000, DefaultEmoji)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if top == nil || top.Value != 6 {
+		t.Fatalf("concurrent SubmitRoll must preserve max value 6, got %+v", top)
+	}
+}

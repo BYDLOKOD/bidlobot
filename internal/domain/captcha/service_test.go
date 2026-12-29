@@ -2,6 +2,7 @@ package captcha
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"strings"
@@ -384,4 +385,110 @@ func countStore(s *fakeStore) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return len(s.byID)
+}
+
+type banFailAPI struct {
+	*testutil.MockAPI
+	banErr error
+}
+
+func (b *banFailAPI) BanChatMember(ctx context.Context, p *telego.BanChatMemberParams) error {
+	if b.banErr != nil {
+		return b.banErr
+	}
+	return b.MockAPI.BanChatMember(ctx, p)
+}
+
+func TestOnAnswerWrongKickFailurePreventsRetry(t *testing.T) {
+	t.Parallel()
+	baseAPI := testutil.NewMockAPI()
+	api := &banFailAPI{MockAPI: baseAPI}
+	store := newFakeStore()
+	svc := NewService(store, api, testLogger(t), 10*time.Minute)
+	now := time.Now().UTC()
+
+	if err := svc.OnJoin(context.Background(),
+		telego.User{ID: 100, FirstName: "Alice"}, -200, 200, now); err != nil {
+		t.Fatal(err)
+	}
+	ch, _ := store.GetByUser(context.Background(), 200, 100)
+	muteAfterJoin := baseAPI.CallCount("RestrictChatMember")
+
+	// Simulate transient BanChatMember failure on wrong answer.
+	api.banErr = errors.New("telegram 500")
+	if err := svc.OnAnswer(context.Background(), telego.CallbackQuery{ID: "q1", From: telego.User{ID: 100}}, ch.ID, ch.CorrectAnswer+99); err != nil {
+		t.Fatal(err)
+	}
+
+	// User immediately tries tapping the correct answer next: MUST be rejected!
+	api.banErr = nil
+	if err := svc.OnAnswer(context.Background(), telego.CallbackQuery{ID: "q2", From: telego.User{ID: 100}}, ch.ID, ch.CorrectAnswer); err != nil {
+		t.Fatal(err)
+	}
+	if baseAPI.CallCount("RestrictChatMember") != muteAfterJoin {
+		t.Fatalf("failed wrong-answer captcha must NEVER unmute on retry")
+	}
+}
+
+type nilChatAPI struct{ *testutil.MockAPI }
+
+func (n nilChatAPI) GetChat(context.Context, *telego.GetChatParams) (*telego.ChatFullInfo, error) {
+	return nil, nil
+}
+
+func TestChatDefaultPermsNilChatNoPanic(t *testing.T) {
+	t.Parallel()
+	perms, err := chatDefaultPerms(context.Background(), nilChatAPI{testutil.NewMockAPI()}, -200)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if perms.CanSendMessages == nil || !*perms.CanSendMessages {
+		t.Fatalf("expected fallback allow-all perms on nil chat, got %+v", perms)
+	}
+}
+
+func TestSendWelcomeUsesSeekableUpload(t *testing.T) {
+	t.Parallel()
+	svc, _, api := newTestService(t)
+	svc.sendWelcome(context.Background(), Challenge{ID: "c1", AbsChatID: 200, UserID: 100, FirstName: "Alice"})
+	if api.CallCount("SendAnimation") != 1 {
+		t.Fatalf("expected 1 SendAnimation call, got %d", api.CallCount("SendAnimation"))
+	}
+	for _, c := range api.Calls {
+		if c.Method == "SendAnimation" {
+			p := c.Params.(*telego.SendAnimationParams)
+			if _, ok := p.Animation.File.(io.Seeker); !ok {
+				t.Fatalf("welcome.mp4 upload body must implement io.Seeker for safe retries, got %T", p.Animation.File)
+			}
+		}
+	}
+}
+
+func TestOnAnswerAndSweepConcurrentClaimNoDoubleAction(t *testing.T) {
+	t.Parallel()
+	svc, store, api := newTestService(t)
+	ch := Generate(100, 200, time.Now().Add(-time.Hour), 10*time.Minute)
+	ch.Username = "alice"
+	ch.MessageID = 77
+	_ = store.Create(context.Background(), ch)
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_ = svc.OnAnswer(context.Background(), telego.CallbackQuery{ID: "q-race", From: telego.User{ID: 100}}, ch.ID, ch.CorrectAnswer)
+	}()
+	go func() {
+		defer wg.Done()
+		_ = svc.Sweep(context.Background(), time.Now().UTC())
+	}()
+	wg.Wait()
+
+	// Exactly one path must win: either kicked (BanChatMember==1, no unmute)
+	// OR solved (BanChatMember==0, RestrictChatMember==1). Never both!
+	bans := api.CallCount("BanChatMember")
+	unmutes := api.CallCount("RestrictChatMember")
+	if bans+unmutes != 1 {
+		t.Fatalf("expected exactly one resolution (ban XOR unmute), got bans=%d unmutes=%d", bans, unmutes)
+	}
 }

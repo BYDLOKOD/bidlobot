@@ -10,10 +10,12 @@
 
 # Local agent state - never relevant inside the image
 .claude
+.omp
 .vscode
 .idea
 
-# Secrets - belt and suspenders; the .env path lives only on the host
+# Secrets - belt and suspenders; the env path lives only on the host
+/env
 .env
 .env.*
 !.env.example
@@ -27,8 +29,6 @@ data/
 
 # Pre-compiled binaries from local `go build`
 /bidlobot
-/bidlobot-backup
-/bidlobot-probe
 
 # Recorded sessions, fixtures only consumed by `go test`
 testdata/
@@ -36,9 +36,13 @@ testdata/
 # Host-side scripts (backup wrapper). The image does not need them.
 scripts/
 
-# Docs and operator-facing prose - go test does not need these, and
-# excluding them keeps the build cache stable across doc-only commits
+# Docs, RDD artifacts and operator-facing prose - go build does not need these, and
+# excluding them keeps the build cache stable across doc/process-only commits
 docs/
+tasks/
+scenarios/
+card.json
+ledger.jsonl
 README.md
 *.md
 

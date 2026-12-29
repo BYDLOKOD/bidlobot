@@ -6,13 +6,12 @@ touches:
   - docker-compose.yml
   - deploy/backup.sh
   - deploy/env.example
-  - scripts/backup.sh
   - .github/workflows/ci.yml
   - .github/workflows/publish.yml
   - .omp/skills/bidlobot-deploy/SKILL.md
   - cmd/bidlobot/
 written: 2026-05-14
-updated: 2026-10-27
+updated: 2026-12-29
 ---
 
 # Deployment
@@ -51,8 +50,9 @@ repository, which holds only `deploy/`:
   rewrites it, and CI rewrites its `newTag` + `digest` lines - the
   digest pins what runs.
 
-Deploy path: push to `master` -> `publish.yml` runs a linear chain:
-`test` (vet + `go test`) gates `image` (linux/amd64, GHCR; emits the
+Deploy path: push to `master` -> `publish.yml` (serialized via
+`concurrency: publish-master`) runs a linear chain:
+`test` (`gofmt`, `go vet`, `go test -race`) gates `image` (linux/amd64, GHCR; emits the
 pushed `TAG` + `DIGEST`), then `smoke` (pull by digest and boot the
 image with a fake token: `--check-config` exit 0, then the documented
 fail-fast Telegram auth gate - GetMe precedes the health listener, so
@@ -92,15 +92,13 @@ backup (scale-to-0 helper-pod recipe) runbooks live in
 `Dockerfile` in the repo root. Multi-stage:
 
 - `golang:1.26-alpine` build stage. `CGO_ENABLED=0` (every Go
-  dependency is pure Go). Build cache via BuildKit. Builds `bidlobot`,
-  `bidlobot-backup`, `bidlobot-probe` into `/out`.
+  dependency is pure Go). Build cache via BuildKit. Builds the single
+  `bidlobot` binary into `/out`.
 - `debian:bookworm-slim` runtime. Installs `bash ca-certificates curl
   ffmpeg tini tzdata unzip wget` (ffmpeg/ffprobe for the TikTok
-  audio check), **yt-dlp pinned release** (2026.10.26, sha256-checked
-  at build; a newer release can be pinned via `YT_DLP_VERSION` arg -
-  the pin restores the TikTok extractor after the 2026-08-10
-  regression, yt-dlp issue #17403, and keeps a working Instagram
-  path), and **Bun 1.3.14 +
+  audio check), **yt-dlp pinned release** (2026.10.26, `YT_DLP_SHA256`
+  verified at build; update both `YT_DLP_VERSION` and `YT_DLP_SHA256`
+  when bumping), and **Bun 1.3.14 +
   `@oh-my-pi/pi-coding-agent` 16.3.6** (the `omp` CLI on PATH,
   version-checked at build). yt-dlp is the **fallback** TikTok source;
   the primary path is the tikwm mirror
@@ -110,9 +108,8 @@ backup (scale-to-0 helper-pod recipe) runbooks live in
   (UID 65532), `WORKDIR /var/lib/bidlobot`, tini as PID 1,
   HEALTHCHECK on the loopback `/health`.
 
-The `bidlobot-backup` binary stays in the image but cannot snapshot a
-running bot (bbolt exclusive flock) - use `deploy/backup.sh`
-(stop/cp/start) instead.
+Host-side backups use `deploy/backup.sh` (`flock` + `EXIT`-trap
+stop/cp/sync/mv/start with null-delimited retention rotation).
 
 ## Compose stack
 
@@ -164,7 +161,7 @@ Optional:
   API).
 - `DEEPSEEK_API_KEY` -- provider credential for the omp CLI. NOT read
   by the Go binary; compose forwards it from the host environment.
-  `deploy.sh` pipes it from `pass show token/deepseek` over SSH.
+  `deploy.sh` pipes it from `pass show deepseek.com/default/key` over SSH.
   **A manual `docker compose up -d` outside `deploy.sh` starts the
   container without it** (the value is a pass-through, not a file
   entry): summarization then fails with `No API key found for
@@ -191,14 +188,10 @@ Optional:
   it survives restarts) or add a bind mount to
   `docker-compose.yml`. A path that does not exist stops the start
   with the other configuration errors.
-- `CLEANUP_DAILY_AT` / `CLEANUP_GRACE` / `CLEANUP_DAILY_BATCH` --
-  legacy gracekick tuning, still validated, **but the scheduler is
-  idle** (no `/cleanup` command exists to seed a campaign). Harmless
-  to keep or drop.
-
 Removed env (no longer read; stale values are ignored): `GLM_API_KEY`,
 `GLM_BASE_URL`, `GLM_MODEL`, `RECORD_UPDATES`, `CLEANUP_DAILY_ENABLED`,
-`CLEANUP_DAILY_THRESHOLD`.
+`CLEANUP_DAILY_THRESHOLD`, `CLEANUP_DAILY_AT`, `CLEANUP_GRACE`,
+`CLEANUP_DAILY_BATCH`.
 
 ## First deploy
 
@@ -337,9 +330,10 @@ disk or logs (memfd transcript, no temp file).
 
 ## CI
 
-`.github/workflows/ci.yml`: `go vet`, `go test -race -cover`, `go
-build` on push/PR; `docker buildx build` (no push) so Dockerfile
-regressions fail CI; `gitleaks` scan. Coverage artifact 7-day.
+`.github/workflows/ci.yml`: `gofmt`, `go vet`, `go test -race -cover`,
+`go build`, `bash docs/llm/validate.sh` on push/PR; `docker buildx build`
+(no push) so Dockerfile regressions fail CI; `gitleaks` scan. All GitHub
+Actions are SHA-pinned. Coverage artifact 7-day.
 
 ## Rollback
 
@@ -367,7 +361,7 @@ docker compose start bot
 ## Operational footguns
 
 - **Single token, two processes**: stop production before running
-  `cmd/probe` or any local `go run ./cmd/bidlobot` against the same
+  any local `go run ./cmd/bidlobot` against the same
   `TG_BOT_TOKEN` (409 getUpdates race).
 - **Forgetting to remove-and-re-add after `/setprivacy` flip**:
   privacy is cached at join; content middlewares stay silent until the

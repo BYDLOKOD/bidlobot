@@ -8,7 +8,7 @@ set -uo pipefail
 
 ROOT="$(git rev-parse --show-toplevel 2>/dev/null || true)"
 [ -z "$ROOT" ] && ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-cd "$ROOT"
+cd "$ROOT" || exit 1
 LLM=docs/llm
 errors=0
 warns=0
@@ -68,6 +68,10 @@ for f in "$LLM"/[0-9][0-9]_*.md; do
   case "$(basename "$f")" in 00_index.md|90_lessons.md) continue ;; esac
   if [ "$(head -1 "$f")" != "---" ]; then
     err "$f: no frontmatter (need id/kind/touches/written/updated)"
+    continue
+  fi
+  if ! awk 'NR>1 && /^---$/{found=1; exit} END{exit !found}' "$f"; then
+    err "$f: malformed frontmatter (missing closing ---)"
     continue
   fi
   upd="$(fm_value "$f" updated)"

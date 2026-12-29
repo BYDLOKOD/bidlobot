@@ -98,7 +98,18 @@ func (r *MembershipRepo) UpsertMember(_ context.Context, p membership.MemberPatc
 			m.IsPremium = *p.IsPremium
 		}
 		if p.Status != membership.StatusUnknown {
-			m.Status = p.Status
+			// Passive message observation (SourceMessage) only proves the
+			// user is currently in the chat; it must never downgrade an
+			// administrator, creator, or restricted status recorded via
+			// chat_member updates.
+			if p.KnownVia == membership.SourceMessage && p.Status == membership.StatusMember &&
+				(m.Status == membership.StatusAdministrator ||
+					m.Status == membership.StatusCreator ||
+					m.Status == membership.StatusRestricted) {
+				// preserve privileged/restricted status
+			} else {
+				m.Status = p.Status
+			}
 		}
 		if p.KnownVia != "" {
 			// Monotonic identity provenance. A live-observed source

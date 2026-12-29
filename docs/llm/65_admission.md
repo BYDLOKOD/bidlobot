@@ -8,7 +8,7 @@ touches:
   - internal/storage/captcha_repo.go
   - internal/storage/admission_attempt_repo.go
 written: 2026-08-16
-updated: 2026-09-12
+updated: 2026-12-29
 ---
 
 # New-member captcha & unauthorized-admission gate

@@ -2,7 +2,7 @@
 id: llm-index
 kind: index
 written: 2026-05-14
-updated: 2026-11-17
+updated: 2026-12-29
 ---
 
 # docs/llm - LLM-facing reference (v3)
@@ -59,7 +59,7 @@ devlog (immutable history). Run `./validate.sh` after any edit.
 ## Removed surfaces (code deleted; docs deleted with them)
 
 - `35_history_import.md` - DM `/import` of a Telegram Desktop export. Removed with the DM console (caa8f55, 2026-06). `internal/histimport` was later cut entirely (197d98a).
-- `40_moderation.md` - DM moderation console (`/warn /mute /ban /cleanup`). Removed (caa8f55). `gracekick` scheduler + `CLEANUP_*` env survive but are idle (no seeding command).
+- `40_moderation.md` - DM moderation console (`/warn /mute /ban /cleanup`). Removed (caa8f55); remaining dead `cleanup`/`gracekick`/`gracekick_repo` code and `CLEANUP_*` env vars were purged in 2026-12.
 - `20_profiles.md` - bio/profile registration FSM. Archived 2026-05-14 (`archive/profiles-bio`, `v0-bio-archive`); buckets kept empty.
 - `10_scope.md` - superseded by [PRD.md](PRD.md) (absorbed on the 2026-08-16 v3 migration).
 

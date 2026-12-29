@@ -318,7 +318,7 @@ func (r *recYTSender) SendPhoto(_ context.Context, p *telego.SendPhotoParams) (*
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.Photos = append(r.Photos, p)
-	return &telego.Message{MessageID: 1001}, nil
+	return &telego.Message{MessageID: 1001, MessageThreadID: p.MessageThreadID}, nil
 }
 func (r *recYTSender) SendVideo(_ context.Context, p *telego.SendVideoParams) (*telego.Message, error) {
 	r.mu.Lock()
@@ -327,19 +327,19 @@ func (r *recYTSender) SendVideo(_ context.Context, p *telego.SendVideoParams) (*
 	if r.VideoErr != nil {
 		return nil, r.VideoErr
 	}
-	return &telego.Message{MessageID: 1002}, nil
+	return &telego.Message{MessageID: 1002, MessageThreadID: p.MessageThreadID}, nil
 }
 func (r *recYTSender) SendAnimation(_ context.Context, p *telego.SendAnimationParams) (*telego.Message, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.Animations = append(r.Animations, p)
-	return &telego.Message{MessageID: 1003}, nil
+	return &telego.Message{MessageID: 1003, MessageThreadID: p.MessageThreadID}, nil
 }
 func (r *recYTSender) SendDocument(_ context.Context, p *telego.SendDocumentParams) (*telego.Message, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.Documents = append(r.Documents, p)
-	return &telego.Message{MessageID: 1004}, nil
+	return &telego.Message{MessageID: 1004, MessageThreadID: p.MessageThreadID}, nil
 }
 func (r *recYTSender) SendMediaGroup(_ context.Context, p *telego.SendMediaGroupParams) ([]telego.Message, error) {
 	r.mu.Lock()
@@ -348,7 +348,7 @@ func (r *recYTSender) SendMediaGroup(_ context.Context, p *telego.SendMediaGroup
 	if r.GroupErr != nil {
 		return nil, r.GroupErr
 	}
-	return []telego.Message{{MessageID: 1005}}, nil
+	return []telego.Message{{MessageID: 1005, MessageThreadID: p.MessageThreadID}}, nil
 }
 
 func ytTestMessage(text string) *telego.Message {

@@ -882,3 +882,31 @@ type stubAdminCacheFunc func(userID int64) bool
 func (f stubAdminCacheFunc) IsAdmin(_ int64, userID int64) (bool, error) {
 	return f(userID), nil
 }
+
+func TestRepPraiseRejectsBotTargetByUsername(t *testing.T) {
+	h, _, members, store, cleanup := newRepHandler(t)
+	defer cleanup()
+	members.put(membership.Member{UserID: 777, Username: "helperbot", FirstName: "Helper", IsBot: true})
+
+	if err := h.HandlePraise(nil, repMessage("/praise @helperbot", aliceUser)); err != nil {
+		t.Fatal(err)
+	}
+	bal, err := store.Balance(context.Background(), storage.AbsChatID(-1001234567890), 777, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bal != 10 {
+		t.Fatalf("bot target must be rejected, got balance=%d want 10", bal)
+	}
+}
+
+func TestRepActorAndMemberDisplayNoDoubleEscape(t *testing.T) {
+	h, _, _, _, cleanup := newRepHandler(t)
+	defer cleanup()
+	if got := h.actorDisplay(&telego.User{ID: 1, FirstName: "A & B"}); got != "A &amp; B" {
+		t.Fatalf("actorDisplay double-escaped: %q", got)
+	}
+	if got := h.memberDisplay(&membership.Member{UserID: 2, FirstName: "C < D"}); got != "C &lt; D" {
+		t.Fatalf("memberDisplay double-escaped: %q", got)
+	}
+}

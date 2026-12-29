@@ -8,7 +8,7 @@ touches:
   - internal/shared/link.go
   - internal/storage/reputation_repo.go
 written: 2026-08-16
-updated: 2026-11-19
+updated: 2026-12-29
 ---
 
 # Reputation

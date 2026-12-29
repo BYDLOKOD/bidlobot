@@ -106,7 +106,7 @@ func (h *Handler) handleChatOverview(ctx *th.Context, msg telego.Message) error 
 	text, err := h.svc.ChatOverview(bgCtx, absChatID)
 	if err != nil {
 		h.log.Error("chat overview failed", "error", err)
-		return h.replyText(ctx, msg, "Failed to retrieve statistics.")
+		return h.replyText(ctx, msg, "Не удалось получить статистику.")
 	}
 
 	return h.replyText(ctx, msg, text)
@@ -119,7 +119,7 @@ func (h *Handler) handleTop(ctx *th.Context, msg telego.Message) error {
 	text, err := h.svc.Top(bgCtx, absChatID)
 	if err != nil {
 		h.log.Error("top stats failed", "error", err)
-		return h.replyText(ctx, msg, "Failed to retrieve top users.")
+		return h.replyText(ctx, msg, "Не удалось получить топ участников.")
 	}
 
 	return h.replyText(ctx, msg, text)
@@ -132,7 +132,7 @@ func (h *Handler) handleToday(ctx *th.Context, msg telego.Message) error {
 	text, err := h.svc.Today(bgCtx, absChatID)
 	if err != nil {
 		h.log.Error("today stats failed", "error", err)
-		return h.replyText(ctx, msg, "Failed to retrieve today's statistics.")
+		return h.replyText(ctx, msg, "Не удалось получить статистику за сегодня.")
 	}
 
 	return h.replyText(ctx, msg, text)
@@ -146,7 +146,7 @@ func (h *Handler) handleMonths(ctx *th.Context, msg telego.Message) error {
 	body, err := h.month.Months(context.Background(), absChatID)
 	if err != nil {
 		h.log.Error("months stats failed", "error", err)
-		return h.replyText(ctx, msg, "Failed to retrieve monthly statistics.")
+		return h.replyText(ctx, msg, "Не удалось получить помесячную статистику.")
 	}
 	return h.replyText(ctx, msg, body)
 }
@@ -159,7 +159,7 @@ func (h *Handler) handleMonth(ctx *th.Context, msg telego.Message, arg string) e
 	body, err := h.month.MonthReport(context.Background(), absChatID, arg)
 	if err != nil {
 		h.log.Error("month stats failed", "error", err, "arg", arg)
-		return h.replyText(ctx, msg, "Failed to retrieve monthly statistics.")
+		return h.replyText(ctx, msg, "Не удалось получить помесячную статистику.")
 	}
 	return h.replyText(ctx, msg, body)
 }

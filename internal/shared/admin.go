@@ -9,29 +9,40 @@ import (
 	"github.com/mymmrac/telego"
 )
 
-const groupAnonymousBotID int64 = 1087968824
+const (
+	groupAnonymousBotID int64 = 1087968824
+	adminFetchTimeout         = 15 * time.Second
+)
 
 type adminEntry struct {
 	admins    map[int64]struct{}
 	fetchedAt time.Time
 }
 
+type adminFetchCall struct {
+	done  chan struct{}
+	entry *adminEntry
+	err   error
+}
+
 type AdminCache struct {
-	mu      sync.RWMutex
-	entries map[int64]*adminEntry
-	ttl     time.Duration
-	api     TelegramAPI
-	botID   int64
-	log     *slog.Logger
+	mu       sync.RWMutex
+	entries  map[int64]*adminEntry
+	inflight map[int64]*adminFetchCall
+	ttl      time.Duration
+	api      TelegramAPI
+	botID    int64
+	log      *slog.Logger
 }
 
 func NewAdminCache(api TelegramAPI, botID int64, log *slog.Logger) *AdminCache {
 	return &AdminCache{
-		entries: make(map[int64]*adminEntry),
-		ttl:     60 * time.Second,
-		api:     api,
-		botID:   botID,
-		log:     log,
+		entries:  make(map[int64]*adminEntry),
+		inflight: make(map[int64]*adminFetchCall),
+		ttl:      60 * time.Second,
+		api:      api,
+		botID:    botID,
+		log:      log,
 	}
 }
 
@@ -59,38 +70,69 @@ func (c *AdminCache) getOrFetch(absChatID int64) (*adminEntry, error) {
 	}
 	c.mu.RUnlock()
 
+	// Deduplicate concurrent fetches per chat without holding c.mu
+	// across network I/O so one slow chat never blocks unrelated chats.
 	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	e, ok = c.entries[absChatID]
-	if ok && time.Since(e.fetchedAt) < c.ttl {
+	if e, ok = c.entries[absChatID]; ok && time.Since(e.fetchedAt) < c.ttl {
+		c.mu.Unlock()
 		return e, nil
 	}
+	if call, waiting := c.inflight[absChatID]; waiting {
+		c.mu.Unlock()
+		<-call.done
+		return call.entry, call.err
+	}
+	call := &adminFetchCall{done: make(chan struct{})}
+	c.inflight[absChatID] = call
+	c.mu.Unlock()
+
+	var entry *adminEntry
+	var err error
+	defer func() {
+		c.mu.Lock()
+		delete(c.inflight, absChatID)
+		if entry != nil {
+			c.entries[absChatID] = entry
+			c.evictStaleLocked(entry.fetchedAt)
+		}
+		call.entry = entry
+		call.err = err
+		close(call.done)
+		c.mu.Unlock()
+	}()
 
 	chatID := -absChatID
-
-	members, err := c.api.GetChatAdministrators(context.Background(), &telego.GetChatAdministratorsParams{
+	ctx, cancel := context.WithTimeout(context.Background(), adminFetchTimeout)
+	members, fetchErr := c.api.GetChatAdministrators(ctx, &telego.GetChatAdministratorsParams{
 		ChatID: telego.ChatID{ID: chatID},
 	})
-	if err != nil {
-		return nil, err
-	}
+	cancel()
+	err = fetchErr
 
-	entry := &adminEntry{
-		admins:    make(map[int64]struct{}),
-		fetchedAt: time.Now(),
-	}
-
-	for _, m := range members {
-		user := m.MemberUser()
-		if user.IsBot {
-			continue
+	if err == nil {
+		entry = &adminEntry{
+			admins:    make(map[int64]struct{}, len(members)),
+			fetchedAt: time.Now(),
 		}
-		entry.admins[user.ID] = struct{}{}
+		for _, m := range members {
+			user := m.MemberUser()
+			if user.IsBot {
+				continue
+			}
+			entry.admins[user.ID] = struct{}{}
+		}
 	}
 
-	c.entries[absChatID] = entry
-	return entry, nil
+	return entry, err
+}
+
+func (c *AdminCache) evictStaleLocked(now time.Time) {
+	cutoff := c.ttl * 5
+	for id, e := range c.entries {
+		if now.Sub(e.fetchedAt) > cutoff {
+			delete(c.entries, id)
+		}
+	}
 }
 
 func IsAnonymousAdmin(userID int64) bool {

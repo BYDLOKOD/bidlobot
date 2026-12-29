@@ -92,6 +92,7 @@ func newBattleHandlerForTest() (*BattleHandler, *stubBattleSender, *fakeBattleCl
 		log:      testLogger(),
 		duration: 5 * time.Second,
 		nextID:   gen.next,
+		stopCh:   make(chan struct{}),
 	}
 	return h, bot, clock, registry, gen
 }
@@ -161,11 +162,11 @@ func TestBattleHandlerRegistersMessageIDs(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Stub assigned 200 (header), 201 (left side), 202 (right side)
-	left, side, ok := registry.LookupByMessageID(201)
+	left, side, ok := registry.LookupByMessageID(1001234567890, 201)
 	if !ok || side != battle.SideLeft {
 		t.Errorf("left lookup failed: %v %v", side, ok)
 	}
-	right, side, ok := registry.LookupByMessageID(202)
+	right, side, ok := registry.LookupByMessageID(1001234567890, 202)
 	if !ok || side != battle.SideRight {
 		t.Errorf("right lookup failed: %v %v", side, ok)
 	}
@@ -388,10 +389,63 @@ func TestBattleHandlerOverlongLabelsRejected(t *testing.T) {
 	}
 }
 
+func TestBattleHandlerAcceptsCyrillicLabelsWithinRuneLimit(t *testing.T) {
+	h, bot, _, registry, _ := newBattleHandlerForTest()
+	// 20 Cyrillic runes = 40 UTF-8 bytes, well within 32-rune MaxLabelLen.
+	cyr := "ПрограммированиеГоЛа"
+	if err := h.HandleBattle(nil, newBattleMessage("/battle "+cyr+" Rust")); err != nil {
+		t.Fatal(err)
+	}
+	if len(bot.Sent) != 3 {
+		t.Fatalf("expected 3 battle messages for valid 20-rune Cyrillic label, got %d (%q)", len(bot.Sent), bot.Sent[0].Text)
+	}
+	if registry.Active() != 1 {
+		t.Fatalf("expected 1 active battle, got %d", registry.Active())
+	}
+}
+
 func TestParseBattleArgsJoinsTrailingTokens(t *testing.T) {
 	left, right, ok := parseBattleArgs("/battle Go Rust language")
 	if !ok || left != "Go" || right != "Rust language" {
 		t.Errorf("got (%q, %q, %v), want (Go, Rust language, true)", left, right, ok)
+	}
+}
+
+func TestBattleHandlerDefusesMentionsAndStopCancelsTimer(t *testing.T) {
+	h, bot, clock, _, _ := newBattleHandlerForTest()
+	if err := h.HandleBattle(nil, newBattleMessage("/battle @alice @bob")); err != nil {
+		t.Fatal(err)
+	}
+	bot.mu.Lock()
+	if len(bot.Sent) != 3 {
+		bot.mu.Unlock()
+		t.Fatalf("expected 3 messages, got %d", len(bot.Sent))
+	}
+	for i, msg := range bot.Sent {
+		if strings.Contains(msg.Text, "@alice") || strings.Contains(msg.Text, "@bob") {
+			bot.mu.Unlock()
+			t.Fatalf("message %d contains raw @mention: %q", i, msg.Text)
+		}
+	}
+	if !strings.Contains(bot.Sent[0].Text, "@\u2060alice") || !strings.Contains(bot.Sent[0].Text, "@\u2060bob") {
+		bot.mu.Unlock()
+		t.Fatalf("header missing defused mentions: %q", bot.Sent[0].Text)
+	}
+	sentBeforeStop := len(bot.Sent)
+	bot.mu.Unlock()
+
+	h.Stop()
+	// Give the timer goroutine a brief moment to observe stopCh before firing.
+	time.Sleep(20 * time.Millisecond)
+	clock.Advance(10 * time.Second)
+	clock.FireAll()
+	time.Sleep(20 * time.Millisecond)
+
+	bot.mu.Lock()
+	got := len(bot.Sent)
+	bot.mu.Unlock()
+	if got != sentBeforeStop {
+		t.Fatalf("Stop() must cancel pending battle close timer; sent grew from %d to %d", sentBeforeStop, got)
 	}
 }
 

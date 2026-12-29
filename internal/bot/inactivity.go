@@ -38,6 +38,7 @@ type inactivitySession struct {
 type inactivityMenu struct {
 	api     shared.TelegramAPI
 	members membership.Store
+	admins  *shared.AdminCache
 	db      *bolt.DB
 
 	mu       sync.Mutex
@@ -93,7 +94,7 @@ func (m *inactivityMenu) results(ctx context.Context, query telego.InlineQuery) 
 			return append(results, inactivityGuide("Уточните название супергруппы после inactive.")), true
 		}
 		title := ownerChatName(chat)
-		if !strings.Contains(strings.ToLower(title), hint) || !m.admin(searchCtx, chat.AbsChatID, query.From.ID) {
+		if !strings.Contains(strings.ToLower(title), hint) || !m.isInlineAdmin(searchCtx, chat.AbsChatID, query.From.ID) {
 			continue
 		}
 		token := m.start(query.From.ID, chat.AbsChatID)
@@ -120,6 +121,27 @@ func inactivityGuide(text string) telego.InlineQueryResult {
 			{{Text: "Выбрать супергруппу", SwitchInlineQueryCurrentChat: &query}},
 		}},
 	}
+}
+
+// isInlineAdmin filters out locally departed users without an API call,
+// then consults AdminCache (60s TTL per chat) during inline-query search
+// to prevent per-keystroke GetChatMember amplification across chats,
+// falling back to live GetChatMember if the cache is absent or errors.
+// Callbacks always re-verify live via m.admin().
+func (m *inactivityMenu) isInlineAdmin(ctx context.Context, chat, actor int64) bool {
+	if m.members != nil {
+		if rec, err := m.members.GetMember(ctx, actor, chat); err == nil && rec != nil {
+			if rec.Status == membership.StatusLeft || rec.Status == membership.StatusKicked {
+				return false
+			}
+		}
+	}
+	if m.admins != nil {
+		if ok, err := m.admins.IsAdmin(chat, actor); err == nil {
+			return ok
+		}
+	}
+	return m.admin(ctx, chat, actor)
 }
 
 func (m *inactivityMenu) admin(ctx context.Context, chat, actor int64) bool {

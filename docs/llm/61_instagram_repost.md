@@ -12,7 +12,7 @@ touches:
   - cmd/bidlobot/config.go
   - cmd/bidlobot/main.go
 written: 2026-09-25
-updated: 2026-12-01
+updated: 2026-12-29
 ---
 
 # Instagram reel/post repost

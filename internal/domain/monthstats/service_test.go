@@ -163,3 +163,57 @@ func TestMonthsListing(t *testing.T) {
 		t.Errorf("months listing wrong:\n%s", out)
 	}
 }
+
+func TestMonthReportRejectsInvalidMonthAndDoesNotMemoize(t *testing.T) {
+	st := newMemStore()
+	svc := newSvcAt(st, "2026-05")
+	for _, bad := range []string{"<b>xss</b>", "2026-13", "2026-00", "2026-4", "not-a-month", "1999-01 extra"} {
+		out, err := svc.MonthReport(context.Background(), 100, bad)
+		if err != nil {
+			t.Fatalf("bad month %q returned error: %v", bad, err)
+		}
+		if strings.Contains(out, "<b>xss</b>") {
+			t.Fatalf("HTML injection in MonthReport output: %q", out)
+		}
+		if _, gerr := st.GetSummary(context.Background(), 100, bad); gerr == nil {
+			t.Fatalf("invalid month %q must NOT be memoized in stats_month_summary", bad)
+		}
+	}
+}
+
+func TestMonthReportEmptyPastMonthNotMemoized(t *testing.T) {
+	st := newMemStore()
+	svc := newSvcAt(st, "2026-05")
+	if _, err := svc.MonthReport(context.Background(), 100, "2020-01"); err != nil {
+		t.Fatal(err)
+	}
+	if _, gerr := st.GetSummary(context.Background(), 100, "2020-01"); gerr == nil {
+		t.Fatal("empty past month must NOT be persisted in stats_month_summary")
+	}
+}
+
+func TestMonthReportRespectsTelegram4096Limit(t *testing.T) {
+	st := newMemStore()
+	longNames := make(fakeResolver)
+	for i := int64(1); i <= 15; i++ {
+		longNames[i] = strings.Repeat("Ю", 80)
+		seedUser(t, st, i, 100-i, 10000-i, 50, 50, 50, 50, 50, 1)
+	}
+	_ = st.Flush(context.Background(), map[FlushKey]*FlushDelta{
+		{AbsChatID: 100, Month: "2026-04", UserID: MetaUserID}: {
+			MsgDelta: 1500, RuneDelta: 150000,
+			LongestUserID: 1, LongestRunes: 5000,
+			LongestExcerpt: strings.Repeat("д", 400), LongestFull: false,
+		},
+	})
+	svc := NewService(st, NewBuffer(st, testLogger()), longNames, testLogger())
+	svc.now = func() time.Time { return time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC) }
+
+	out, err := svc.MonthReport(context.Background(), 100, "2026-04")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len([]rune(out)) > 4096 {
+		t.Fatalf("MonthReport exceeded 4096 chars: len=%d", len([]rune(out)))
+	}
+}

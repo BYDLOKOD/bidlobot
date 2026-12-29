@@ -93,3 +93,22 @@ func TestBuffer_ConcurrentRecordAndWindow(t *testing.T) {
 		}
 	}
 }
+
+func TestBuffer_ChurnCompactsBackingArray(t *testing.T) {
+	b := NewBuffer(BufferConfig{MaxPerChat: 10, MaxBytesChat: 1 << 20, MaxChats: 4})
+	for i := 1; i <= 500; i++ {
+		b.Record(1, e(i, "churn-payload"))
+	}
+	win, tot := b.Window(1, 100)
+	if tot != 10 || len(win) != 10 || win[0].MsgID != 491 || win[9].MsgID != 500 {
+		t.Fatalf("unexpected window after churn: tot=%d win=%+v", tot, win)
+	}
+	b.mu.Lock()
+	r := b.chats[1]
+	c := cap(r.entries)
+	h := r.head
+	b.mu.Unlock()
+	if c > 64 || h > 10 {
+		t.Fatalf("backing array not bounded after churn: cap=%d head=%d", c, h)
+	}
+}

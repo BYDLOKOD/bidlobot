@@ -1,0 +1,32 @@
+{
+  "pin": {
+    "file": "card.json",
+    "revision": "rev1",
+    "turn": "turn1"
+  },
+  "picture": "bidlobot (master@10b7581 -> audit/rdd-migration-and-full-audit -> merge --no-ff -> origin/master): RDD-каркас (00_index.md, TZ.md, TODO.md, tasks/, scenarios/, docs/contracts/, card.json, ledger.jsonl) + полный многослойный аудит (media, bot core, domain/games, storage/shared/cmd, docs/CI/deploy) + фиксы всех багов с TDD и независимым ревью + RETRO/WAVE-EXIT + merge --no-ff в master и push в origin/master.",
+  "result": "Проект BidloBot полностью мигрирован на RDD (todo.py validate == 0, audit-links == 0), проведён исчерпывающий аудит всех слоёв и все подтверждённые баги исправлены с регрессионными тестами в мажорной ветке audit/rdd-migration-and-full-audit, влитой --no-ff в master и отправленной в origin/master.",
+  "changes": [
+    "Создаётся полный RDD-контур в корне (00_index.md, TZ.md, TODO.md, card.json, ledger.jsonl, questions.md, tasks/, scenarios/, docs/contracts/) и синхронизируются AGENTS.md/CLAUDE.md/README.md/docs/llm.",
+    "Исправляются все подтверждённые баги логики, безопасности, гонок, утечек ресурсов, хранилища bbolt, медиа-пайплайнов, конфига, скриптов и CI/CD с регрессионными тестами."
+  ],
+  "stays": [
+    "Стек (Go 1.26, telego + telegohandler, embedded bbolt) и односервисная модель деплоя (single container, non-root, tini).",
+    "Текущая продуктовая поверхность и строгий запрет на возврат удалённой модерации, GLM, био-профилей и xshot.",
+    "Совместимость схемы bbolt, существующие поведенческие тесты и рабочий контракт docs/llm/validate.sh."
+  ],
+  "risks": [
+    "Незакоммиченные локальные правки пользователя (.omp/skills/bidlobot-deploy/scripts/deploy.sh, docs/llm/70_deployment.md, .omp/jev/) не должны потеряться или случайно утечь; push в master запускает production publish.yml."
+  ],
+  "assumptions": [
+    "Основная ветка репозитория — master (origin/master), а не main.",
+    "Работа ведётся полностью автономно от имени Oleg Veschin <veschindev@gmail.com> с явным разрешением владельца на вливание и push в origin/master."
+  ],
+  "acceptance": [
+    "python3 /home/veschin/.gemini/config/skills/rdd/scripts/todo.py --root . validate -> exit 0",
+    "python3 /home/veschin/.gemini/config/skills/rdd/scripts/todo.py --root . audit-links -> exit 0",
+    "GOMAXPROCS=1 nice -n 19 go vet ./... && GOMAXPROCS=1 nice -n 19 go test -p 1 -race -count=1 ./... -> exit 0",
+    "bash docs/llm/validate.sh -> 0 error(s)",
+    "git branch audit/rdd-migration-and-full-audit merged --no-ff into master and pushed to origin/master"
+  ]
+}

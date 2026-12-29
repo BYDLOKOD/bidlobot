@@ -605,3 +605,193 @@ func TestReferralCallbackExpiredStale(t *testing.T) {
 		t.Fatalf("expired alert copy, got %q", sender.Answered[0].Text)
 	}
 }
+
+func TestReferralBadPathsStateKindDefuseAndNoDoubleEscape(t *testing.T) {
+	h, sender, repo, cleanup := newRefTestHandler(t, &fixedAdminChecker{allow: true})
+	defer cleanup()
+
+	// Seed two services: "Beta" (ID 1) and "Gamma" (ID 2).
+	svc1, _, err := repo.Create(context.Background(), 100777,
+		referral.Service{Name: "Beta @all", Effect: "bonus @here"},
+		referral.Referral{OwnerUserID: 100, OwnerDisplay: ownerDisplay(&telego.User{ID: 100, FirstName: "Tom & Jerry"}), URL: "https://beta.example/1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = repo.Create(context.Background(), 100777,
+		referral.Service{Name: "Gamma"},
+		referral.Referral{OwnerUserID: 200, OwnerDisplay: "bob", URL: "https://gamma.example/1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// /refs must defuse @ mentions and NOT double-escape OwnerDisplay.
+	if err := h.HandleList(nil, refMsg("/refs", aliceUser)); err != nil {
+		t.Fatal(err)
+	}
+	listText := sender.lastSentText()
+	if strings.Contains(listText, "&amp;amp;") {
+		t.Fatalf("/refs double-escaped OwnerDisplay: %q", listText)
+	}
+	if strings.Contains(listText, "@all") || strings.Contains(listText, "@here") {
+		t.Fatalf("/refs leaked bare @ mention in service name/effect: %q", listText)
+	}
+
+	// Open picker, then insert "Alpha" (shifts positional indices!) BEFORE clicking Beta.
+	if err := h.HandleRegister(nil, refMsg("/refreg", aliceUser)); err != nil {
+		t.Fatal(err)
+	}
+	betaCB, ok := findButton(sender.lastSentKeyboard(), "Beta @all — bonus @here")
+	if !ok {
+		t.Fatalf("Beta button not found in picker: %+v", sender.lastSentKeyboard())
+	}
+	_, _, err = repo.Create(context.Background(), 100777,
+		referral.Service{Name: "Alpha"},
+		referral.Referral{OwnerUserID: 300, OwnerDisplay: "carol", URL: "https://alpha.example/1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.HandleCallback(nil, refCallback(betaCB, aliceUser, -100777, 5002)); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(sender.lastEditText(), "Beta") {
+		t.Fatalf("TOCTOU: clicking Beta after Alpha insert selected wrong service (ID %d expected): %q", svc1.ID, sender.lastEditText())
+	}
+
+	// findAwaiting must NOT match stateAwaitChoice.
+	h.mu.Lock()
+	for _, it := range h.byToken {
+		it.state = stateAwaitChoice
+	}
+	h.mu.Unlock()
+	if got := h.findAwaiting(aliceUser.ID, -100777, 5002); got != nil {
+		t.Fatal("findAwaiting must NOT swallow messages in stateAwaitChoice")
+	}
+}
+
+func TestReferralCallbackCrossKindAndWrongStateRejected(t *testing.T) {
+	admins := stubAdminCacheFunc(func(id int64) bool { return id == aliceUser.ID })
+	h, sender, repo, cleanup := newRefTestHandler(t, admins)
+	defer cleanup()
+
+	absChat := storage.AbsChatID(-100777)
+	svc, ref, err := repo.Create(context.Background(), absChat,
+		referral.Service{Name: "Alpha", NameKey: "alpha"},
+		referral.Referral{OwnerUserID: bobUser.ID, OwnerDisplay: "bob", URL: "https://alpha.example/1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Open a registration picker for alice.
+	if err := h.HandleRegister(nil, refMsg("/refreg", aliceUser)); err != nil {
+		t.Fatal(err)
+	}
+	kb := sender.lastSentKeyboard()
+	alphaCB, ok := findButton(kb, "Alpha")
+	if !ok {
+		t.Fatal("Alpha button missing")
+	}
+	regTok, ok := rfToken(alphaCB)
+	if !ok {
+		t.Fatalf("bad token in %q", alphaCB)
+	}
+
+	// Forging a moderation delete callback using a registration token must be rejected.
+	if err := h.HandleCallback(nil, refCallback(rfDeleteBad+regTok, aliceUser, -100777, 5001)); err != nil {
+		t.Fatal(err)
+	}
+	// Forging rfCreate while still in statePicker must be rejected.
+	if err := h.HandleCallback(nil, refCallback(rfCreate+regTok, aliceUser, -100777, 5001)); err != nil {
+		t.Fatal(err)
+	}
+	// Existing referral must still be present (not deleted).
+	if _, err := repo.GetReferral(context.Background(), absChat, ref.ID); err != nil {
+		t.Fatalf("cross-kind delete callback mutated store: %v", err)
+	}
+
+	// Open a moderation confirmation for alice and forge a picker select callback on its token.
+	if err := h.HandleReport(nil, refMsg("/refreport "+strconv.FormatUint(ref.ID, 10), aliceUser)); err != nil {
+		t.Fatal(err)
+	}
+	modKB := sender.lastSentKeyboard()
+	delCB, ok := findButton(modKB, "Скам")
+	if !ok {
+		t.Fatal("Скам button missing")
+	}
+	modTok, ok := rfToken(delCB)
+	if !ok {
+		t.Fatalf("bad moderation token in %q", delCB)
+	}
+	editsBefore := len(sender.Edited)
+	if err := h.HandleCallback(nil, refCallback(rfSelect+strconv.FormatUint(svc.ID, 10)+":"+modTok, aliceUser, -100777, 5002)); err != nil {
+		t.Fatal(err)
+	}
+	if len(sender.Edited) != editsBefore {
+		t.Fatalf("registration callback on moderation token mutated prompt")
+	}
+}
+
+func TestReferralConcurrentDoubleTapAndCancelRace(t *testing.T) {
+	admins := stubAdminCacheFunc(func(id int64) bool { return id == aliceUser.ID })
+	h, sender, repo, cleanup := newRefTestHandler(t, admins)
+	defer cleanup()
+
+	absChat := storage.AbsChatID(-100777)
+	_, _, err := repo.Create(context.Background(), absChat,
+		referral.Service{Name: "Gamma", NameKey: "gamma"},
+		referral.Referral{OwnerUserID: bobUser.ID, OwnerDisplay: "bob", URL: "https://gamma.example/bob"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := h.HandleRegister(nil, refMsg("/refreg", aliceUser)); err != nil {
+		t.Fatal(err)
+	}
+	kb := sender.lastSentKeyboard()
+	gammaCB, ok := findButton(kb, "Gamma")
+	if !ok {
+		t.Fatal("Gamma button missing")
+	}
+	tok, ok := rfToken(gammaCB)
+	if !ok {
+		t.Fatalf("bad token in %q", gammaCB)
+	}
+	// Move to stateAwaitURL.
+	if err := h.HandleCallback(nil, refCallback(gammaCB, aliceUser, -100777, 5001)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Race cancel callback + URL reply + second cancel simultaneously under -race.
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			switch i % 2 {
+			case 0:
+				_ = h.HandleCallback(nil, refCallback(rfCancel+tok, aliceUser, -100777, 5001))
+			default:
+				_ = h.HandleRegistrationInput(nil, refReply("https://gamma.example/alice", aliceUser, 5001))
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	// After the race, the interaction must be gone and at most one terminal edit occurred.
+	if it := h.getInteraction(tok); it != nil {
+		t.Fatalf("interaction still present after terminal race")
+	}
+	sender.mu.Lock()
+	terminalEdits := 0
+	for _, ed := range sender.Edited {
+		if strings.Contains(ed.Text, "сохранена") || strings.Contains(ed.Text, "отменено") {
+			terminalEdits++
+		}
+	}
+	sender.mu.Unlock()
+	if terminalEdits != 1 {
+		t.Fatalf("expected exactly 1 terminal edit after concurrent race, got %d", terminalEdits)
+	}
+}

@@ -7,7 +7,7 @@ touches:
   - internal/domain/summarize/
   - internal/storage/deferred_repo.go
 written: 2026-05-15
-updated: 2026-05-16
+updated: 2026-12-29
 ---
 
 # Chat summarization (`/summarize`)

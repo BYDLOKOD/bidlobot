@@ -41,7 +41,7 @@ func (s *Service) ChatOverview(ctx context.Context, absChatID int64) (string, er
 	}
 
 	if len(statsList) == 0 {
-		return "<b>Chat Statistics</b>\nNo data yet.", nil
+		return "<b>Статистика чата</b>\nПока нет данных.", nil
 	}
 
 	totalMsgs := int64(0)

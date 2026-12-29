@@ -20,8 +20,6 @@ import (
 	"github.com/veschin/bidlobot/internal/bot"
 	"github.com/veschin/bidlobot/internal/domain/birthday"
 	"github.com/veschin/bidlobot/internal/domain/captcha"
-	"github.com/veschin/bidlobot/internal/domain/cleanup"
-	"github.com/veschin/bidlobot/internal/domain/gracekick"
 	"github.com/veschin/bidlobot/internal/domain/membership"
 	"github.com/veschin/bidlobot/internal/domain/monthstats"
 	"github.com/veschin/bidlobot/internal/domain/stats"
@@ -105,7 +103,6 @@ func main() {
 	adminCache := shared.NewAdminCache(tgBot, botInfo.ID, log)
 
 	limiter := ratelimit.New(ratelimit.Config{Logger: log})
-	defer limiter.Close()
 
 	tgClient, err := tgclient.New(tgclient.Config{
 		Bot:         tgBot,
@@ -142,15 +139,6 @@ func main() {
 
 	inlineSvc := bot.NewInlineService(log)
 
-	// Cleanup kicks go through the rate-limited + retried wrapper so that
-	// a 200-candidate sweep never trips Telegram's per-chat budget and
-	// transient 429/5xx don't kill the worker mid-flight. Progress
-	// EditMessageText calls go through the wrapper for the same reason.
-	// cleanupSvc is the evidence-graded previewer + ban+unban executor.
-	// It is driven by the DM /cleanup campaign (gracekick), never by a
-	// public callback - the old immediate-kick CleanupExecutor was
-	// removed (the owner's model is the daily public grace lifecycle).
-	cleanupSvc := cleanup.NewService(memberRepo, tgClient, log)
 	// Chat summarization via Pi/OMP (always on). Validates the binary at
 	// startup; a missing or non-executable binary fails fast.
 	piBinary := cfg.PIBinary
@@ -173,6 +161,7 @@ func main() {
 	// inside Telegram's 20 msg/min/chat.
 	app := bot.NewApp(tgBot, tgClient, log, adminCache, statsBuffer, monthBuffer, memberSvc, inlineSvc)
 	app.SetBotOwnerID(cfg.BotOwnerID)
+	app.SetBotUsername(botInfo.Username)
 	app.SetAdmissionAttemptStore(admissionAttemptRepo)
 	app.SetDeferredQueue(storage.NewDeferredRepo(db))
 	app.AttachMemberMenus(db, botInfo.ID)
@@ -246,31 +235,12 @@ func main() {
 	// Summarization via Pi/OMP. Always-on; validated binary at startup.
 	app.AttachSummarize(summarizeSvc, tgClient)
 
-	// Inactive-cleanup campaign. Command-driven: nothing happens until
-	// an admin runs `/cleanup`. The daily scheduler then drives the
-	// public tag -> grace -> kick lifecycle. cleanupSvc is the ban+unban
-	// kicker.
-	gkRepo := storage.NewGraceKickRepo(db)
-	gkSvc := gracekick.NewService(
-		gkRepo, cleanupSvc, memberRepo, tgClient,
-		gracekick.Config{
-			Grace: cfg.CleanupGrace,
-			Batch: cfg.CleanupDailyBatch,
-		},
-		log,
-	)
-	app.AttachDailyCleanup(gkSvc, cfg.CleanupDailyAtMin)
-	log.Info("inactive-cleanup campaign wired (command-driven)",
-		"daily_at_utc", cfg.CleanupDailyAtRaw,
-		"grace", cfg.CleanupGraceRaw, "batch", cfg.CleanupDailyBatch)
-
 	// New-member captcha (opt-in via CAPTCHA_ENABLED). When off, the bot
 	// is unchanged. The service reuses tgClient (rate-limited + retried)
-	// for every send/edit/restrict/kick; the kick is a self-contained
-	// ban+unban sequence, so it has no dependency on cleanupSvc.
+	// for every send/edit/restrict/kick.
 	if cfg.CaptchaEnabled {
 		captchaRepo := storage.NewCaptchaRepo(db)
-		captchaSvc := captcha.NewService(captchaRepo, tgClient.Bot(), log, cfg.CaptchaTimeout)
+		captchaSvc := captcha.NewService(captchaRepo, tgClient, log, cfg.CaptchaTimeout)
 		app.AttachCaptcha(captchaSvc)
 		log.Info("captcha enabled", "timeout", cfg.CaptchaTimeoutRaw)
 	}
@@ -281,7 +251,9 @@ func main() {
 	summarizeSvc.SetAppContext(ctx)
 	summarizeSvc.AttachWaitGroup(app.InFlight())
 
+	runDone := make(chan struct{})
 	go func() {
+		defer close(runDone)
 		if err := app.Run(ctx, statsHandler); err != nil {
 			log.Error("bot run error", "error", err)
 			cancel()
@@ -292,6 +264,12 @@ func main() {
 	log.Info("shutdown signal received")
 
 	app.Stop()
+	select {
+	case <-runDone:
+	case <-time.After(bot.ShutdownTimeout):
+		log.Warn("shutdown: app.Run did not exit in time", "timeout", bot.ShutdownTimeout)
+	}
+	limiter.Close()
 
 	if err := store.Close(); err != nil {
 		log.Error("close database", "error", err)

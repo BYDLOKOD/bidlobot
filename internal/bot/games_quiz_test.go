@@ -422,7 +422,7 @@ func TestQuizFromBotIgnored(t *testing.T) {
 func snapshot(a *quiz.ActiveQuizzes) map[int64]*quiz.ActiveQuiz {
 	out := make(map[int64]*quiz.ActiveQuiz)
 	for i := int64(1); i <= 2000; i++ {
-		if q := a.Get(i); q != nil {
+		if q := a.Get(1001234567890, i); q != nil {
 			out[i] = q
 		}
 	}

@@ -161,3 +161,68 @@ func TestSendSlideshowAllowsAutomaticLinkDetection(t *testing.T) {
 		t.Fatal("slideshow disables Telegram URL, mention and hashtag detection")
 	}
 }
+
+type badResultSlideshowCaller struct {
+	calls int
+}
+
+func (c *badResultSlideshowCaller) Call(_ context.Context, _ string, _ *telegoapi.RequestData) (*telegoapi.Response, error) {
+	c.calls++
+	return &telegoapi.Response{Ok: true, Result: json.RawMessage(`{not-json`)}, nil
+}
+
+func TestSendSlideshowPostOkDecodeDoesNotDuplicateSend(t *testing.T) {
+	caller := &badResultSlideshowCaller{}
+	c := newClientWithCaller(t, caller)
+	c.richCaller = caller
+	_, err := c.SendSlideshow(context.Background(), &SlideshowParams{
+		ChatID: telego.ChatID{ID: -100},
+		Photos: []telego.InputFile{{URL: "https://example.com/a.jpg"}},
+	})
+	if err == nil {
+		t.Fatal("expected decode error")
+	}
+	if caller.calls != 1 {
+		t.Fatalf("post-Ok decode error retried %d times, want 1 (must not duplicate posted slideshow)", caller.calls)
+	}
+}
+
+func TestRichTransportErrorEmptyTokenDoesNotCorruptMessage(t *testing.T) {
+	err := (&richTransportError{cause: errors.New("boom"), token: ""}).Error()
+	if err != "boom" {
+		t.Fatalf("got %q, want %q", err, "boom")
+	}
+}
+
+type endpointCaptureCaller struct {
+	endpoint string
+}
+
+func (c *endpointCaptureCaller) Call(_ context.Context, endpoint string, _ *telegoapi.RequestData) (*telegoapi.Response, error) {
+	c.endpoint = endpoint
+	return &telegoapi.Response{Ok: true, Result: json.RawMessage(`{"message_id":7,"chat":{"id":-100,"type":"supergroup"}}`)}, nil
+}
+
+func TestSendSlideshowUsesBotAPIServer(t *testing.T) {
+	capture := &endpointCaptureCaller{}
+	bot, err := telego.NewBot(
+		"123456:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsawX",
+		telego.WithAPIServer("https://tg.internal.test"),
+		telego.WithAPICaller(capture),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := newClientWithCaller(t, capture)
+	c.bot = bot
+	c.richCaller = capture
+	if _, err := c.SendSlideshow(context.Background(), &SlideshowParams{
+		ChatID: telego.ChatID{ID: -100},
+		Photos: []telego.InputFile{{URL: "https://example.com/a.jpg"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(capture.endpoint, "https://tg.internal.test/bot") {
+		t.Fatalf("expected custom bot APIServer prefix, got %q", capture.endpoint)
+	}
+}

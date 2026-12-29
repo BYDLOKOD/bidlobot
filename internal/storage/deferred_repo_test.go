@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	bolt "go.etcd.io/bbolt"
 )
 
 func TestDeferredQueue_EnqueueListByUser(t *testing.T) {
@@ -130,5 +132,42 @@ func TestDeferredQueue_Empty(t *testing.T) {
 	}
 	if len(jobs) != 0 {
 		t.Fatalf("empty queue returned %d jobs", len(jobs))
+	}
+}
+
+func TestDeferredQueue_CorruptRowDoesNotBrickListAndIsCollectedByGC(t *testing.T) {
+	store, err := NewBoltStore(filepath.Join(t.TempDir(), "corrupt.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	repo := NewDeferredRepo(store.DB())
+	ctx := context.Background()
+
+	if err := store.DB().Update(func(tx *bolt.Tx) error {
+		return tx.Bucket(bktDeferred).Put([]byte("dj:00000000000000000001"), []byte("{not-json"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.Enqueue(ctx, DeferredJob{
+		UserID: 100, Type: DeferredTikTok, ChatID: -10, CreatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	jobs, err := repo.ListByUser(ctx, 100)
+	if err != nil {
+		t.Fatalf("ListByUser bricked by corrupt row: %v", err)
+	}
+	if len(jobs) != 1 {
+		t.Fatalf("ListByUser got %d jobs, want 1", len(jobs))
+	}
+
+	removed, err := repo.GarbageCollect(ctx, time.Now().UTC().Add(-DeferredTTL))
+	if err != nil {
+		t.Fatalf("GarbageCollect: %v", err)
+	}
+	if removed != 1 {
+		t.Fatalf("GarbageCollect removed %d, want 1 (the corrupt row)", removed)
 	}
 }

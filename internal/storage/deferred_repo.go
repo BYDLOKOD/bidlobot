@@ -88,14 +88,19 @@ func (r *DeferredRepo) Enqueue(_ context.Context, job DeferredJob) error {
 }
 
 // ListByUser returns all jobs for the given user in chronological order.
+// Corrupt entries are skipped so one bad row cannot brick /flush for
+// other users; GarbageCollect removes corrupt rows on its next sweep.
 func (r *DeferredRepo) ListByUser(_ context.Context, userID int64) ([]DeferredJob, error) {
 	var jobs []DeferredJob
 	err := r.db.View(func(tx *bolt.Tx) error {
 		b := tx.Bucket(bktDeferred)
+		if b == nil {
+			return nil
+		}
 		return b.ForEach(func(k, v []byte) error {
 			var job DeferredJob
 			if err := json.Unmarshal(v, &job); err != nil {
-				return fmt.Errorf("unmarshal deferred job: %w", err)
+				return nil
 			}
 			if job.UserID == userID {
 				job.Key = string(k)
@@ -109,22 +114,31 @@ func (r *DeferredRepo) ListByUser(_ context.Context, userID int64) ([]DeferredJo
 
 func (r *DeferredRepo) Delete(_ context.Context, key string) error {
 	return r.db.Update(func(tx *bolt.Tx) error {
-		return tx.Bucket(bktDeferred).Delete([]byte(key))
+		b := tx.Bucket(bktDeferred)
+		if b == nil {
+			return nil
+		}
+		return b.Delete([]byte(key))
 	})
 }
 
 // GarbageCollect removes entries whose CreatedAt is before the given
-// cutoff. Returns the number of entries removed.
+// cutoff, as well as corrupt unparseable rows. Returns the number of
+// entries removed.
 func (r *DeferredRepo) GarbageCollect(_ context.Context, before time.Time) (int, error) {
 	before = before.UTC()
 	removed := 0
 	err := r.db.Update(func(tx *bolt.Tx) error {
 		b := tx.Bucket(bktDeferred)
+		if b == nil {
+			return nil
+		}
 		c := b.Cursor()
 		var toDelete [][]byte
 		for k, v := c.First(); k != nil; k, v = c.Next() {
 			var job DeferredJob
 			if err := json.Unmarshal(v, &job); err != nil {
+				toDelete = append(toDelete, append([]byte(nil), k...))
 				continue
 			}
 			if job.CreatedAt.Before(before) {

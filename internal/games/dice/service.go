@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -22,6 +23,7 @@ type RollOutcome struct {
 // Service owns the leaderboard logic. It does not roll the dice itself;
 // callers pass in the value Telegram returned in sendDice's Message.Dice.
 type Service struct {
+	mu    sync.Mutex
 	store Store
 	log   *slog.Logger
 }
@@ -44,11 +46,8 @@ func NewService(store Store, log *slog.Logger) *Service {
 //   - userID must be non-zero
 //   - absChatID must be non-zero
 //
-// The store is read in its own call and written only on a strict
-// improvement. Two concurrent rolls of the same emoji in the same chat
-// race; the later writer wins. That race is acceptable for a 200-member
-// chat (collisions on the exact same tick are vanishingly rare and the
-// worst outcome is a stale "new record" announcement).
+// SubmitRoll serializes read-modify-write via s.mu so concurrent rolls
+// in the same chat cannot overwrite a higher record with a lower one.
 func (s *Service) SubmitRoll(ctx context.Context, absChatID int64, emoji string, value int, userID int64, username, firstName string, ts time.Time) (*RollOutcome, error) {
 	if absChatID == 0 {
 		return nil, fmt.Errorf("dice: absChatID is zero")
@@ -68,6 +67,9 @@ func (s *Service) SubmitRoll(ctx context.Context, absChatID int64, emoji string,
 	} else {
 		ts = ts.UTC()
 	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
 	prev, err := s.store.Get(ctx, absChatID, emoji)
 	if err != nil && err != ErrNotFound {

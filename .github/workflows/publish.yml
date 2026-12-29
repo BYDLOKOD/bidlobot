@@ -18,7 +18,10 @@ on:
 
 permissions:
   contents: read
-  packages: write
+
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   IMAGE: ghcr.io/bydlokod/bidlobot
@@ -38,16 +41,22 @@ jobs:
           go-version: '1.26'
           cache: true
 
+      - name: gofmt
+        run: test -z "$(gofmt -l cmd/ internal/)"
+
       - name: go vet
         run: go vet ./...
 
-      - name: go test
-        run: go test ./...
+      - name: go test -race
+        run: go test -race ./...
 
   image:
     needs: test
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
     outputs:
       TAG: ${{ steps.tag.outputs.TAG }}
       DIGEST: ${{ steps.digest.outputs.DIGEST }}
@@ -113,6 +122,8 @@ jobs:
     needs: image
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      packages: read
     steps:
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
@@ -204,6 +215,8 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           sed -i "s|newTag: .*|newTag: $TAG|" deploy/kustomization.yaml
           sed -i "s|digest: .*|digest: $DIGEST|" deploy/kustomization.yaml
+          grep -Fq "newTag: $TAG" deploy/kustomization.yaml || { echo "failed to update newTag in deploy/kustomization.yaml" >&2; exit 1; }
+          grep -Fq "digest: $DIGEST" deploy/kustomization.yaml || { echo "failed to update digest in deploy/kustomization.yaml" >&2; exit 1; }
           if git diff --quiet -- deploy/kustomization.yaml; then
             echo "newTag already $TAG; nothing to push"
             exit 0

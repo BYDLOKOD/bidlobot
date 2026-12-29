@@ -22,7 +22,7 @@ touches:
   - internal/storage/guess_repo.go
   - internal/storage/hangman_repo.go
 written: 2026-05-15
-updated: 2026-05-15
+updated: 2026-12-29
 ---
 
 # Mini-games

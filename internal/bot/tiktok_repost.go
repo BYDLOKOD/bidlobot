@@ -27,6 +27,7 @@ package bot
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/url"
@@ -34,6 +35,8 @@ import (
 	"os/exec"
 	"regexp"
 	"strings"
+	"syscall"
+	"time"
 
 	"github.com/mymmrac/telego"
 	th "github.com/mymmrac/telego/telegohandler"
@@ -59,15 +62,30 @@ type tiktokVideoIndex interface {
 // Package-level so tests can substitute a stub.
 var ffprobeHasAudio = defaultFFprobeHasAudio
 
-// defaultFFprobeHasAudio runs ffprobe to check for an audio stream. If
-// ffprobe is not installed or fails on a file, it degrades to "assume
-// audio present" so a broken ffprobe never blocks all TikTok reposts.
+// ffprobeTimeout bounds one ffprobe invocation; package-level so tests
+// can verify timeout handling quickly with a hanging stub binary.
+var ffprobeTimeout = 10 * time.Second
+
+// defaultFFprobeHasAudio runs ffprobe with a bounded timeout to check for
+// an audio stream. If ffprobe is not installed, times out, or fails on a
+// file, it degrades to "assume audio present" so a broken ffprobe never
+// blocks all TikTok reposts.
 func defaultFFprobeHasAudio(path string) bool {
 	if _, err := exec.LookPath("ffprobe"); err != nil {
 		return true
 	}
-	cmd := exec.Command("ffprobe", "-v", "error", "-select_streams", "a",
-		"-show_entries", "stream=codec_type", "-of", "csv=p=0", path)
+	ctx, cancel := context.WithTimeout(context.Background(), ffprobeTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "ffprobe", "-v", "error", "-select_streams", "a",
+		"-show_entries", "stream=codec_type", "-of", "csv=p=0", "--", path)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process != nil {
+			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
+		return nil
+	}
+	cmd.WaitDelay = 500 * time.Millisecond
 	output, err := cmd.Output()
 	if err != nil {
 		return true
@@ -84,20 +102,32 @@ var tiktokHosts = map[string]struct{}{
 	"vt.tiktok.com": {},
 }
 
-// tiktokURLRe finds TikTok video URLs in text. Matches:
-//
-//	https://www.tiktok.com/@user/video/123456789
-//	https://vm.tiktok.com/ABCDEF/
-//	https://vt.tiktok.com/ZSCqHSWxM/
-//	https://m.tiktok.com/v/123456789.html
-//	tiktok.com/@user/video/123456789 (scheme-less, edge case)
-//
-// Conservative: stops at whitespace and trailing punctuation.
-var tiktokURLRe = regexp.MustCompile(`(?i)\b((?:https?://)?(?:www\.|m\.)?(?:(?:vm|vt)\.)?tiktok\.com[/\S]*[^\s<>"')\]]*)`)
+// tiktokURLRe finds TikTok video URLs in text, anchored on text delimiters
+// so domains embedded inside another URL's path or query are not matched.
+var tiktokURLRe = regexp.MustCompile(`(?i)(?:^|[\s<>"'(\[])((?:https?://)?(?:www\.|m\.)?(?:(?:vm|vt)\.)?tiktok\.com[/\S]*[^\s<>"')\]]*)`)
 
 // isTikTokHost normalizes host and checks the exact allowlist.
 func isTikTokHost(host string) bool {
 	return hostAllowed(host, []string{"www.", "m.", "vm.", "vt."}, tiktokHosts)
+}
+
+// validTikTokURL verifies scheme (http/https), absence of userinfo,
+// allowlisted TikTok host, and a non-empty path (rejecting bare homepages).
+func validTikTokURL(raw string) bool {
+	if raw == "" {
+		return false
+	}
+	u, err := url.Parse(ensureScheme(raw))
+	if err != nil {
+		return false
+	}
+	if !strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https") {
+		return false
+	}
+	if u.User != nil || !isTikTokHost(u.Host) {
+		return false
+	}
+	return strings.Trim(u.Path, "/") != ""
 }
 
 // --- Decision gate (unit-testable) --------------------------------------
@@ -116,14 +146,14 @@ func tiktokDecision(msg *telego.Message) (act bool, tiktokURL string) {
 	// Check text entities first (url/text_link types pointing at TikTok hosts).
 	for _, e := range msg.Entities {
 		if (e.Type == "url" || e.Type == "text_link") && e.URL != "" {
-			if u, err := url.Parse(e.URL); err == nil && isTikTokHost(u.Host) {
+			if validTikTokURL(e.URL) {
 				return true, e.URL
 			}
 		}
 	}
 	for _, e := range msg.CaptionEntities {
 		if (e.Type == "url" || e.Type == "text_link") && e.URL != "" {
-			if u, err := url.Parse(e.URL); err == nil && isTikTokHost(u.Host) {
+			if validTikTokURL(e.URL) {
 				return true, e.URL
 			}
 		}
@@ -131,9 +161,12 @@ func tiktokDecision(msg *telego.Message) (act bool, tiktokURL string) {
 
 	// Scan bare URLs in text and caption.
 	for _, m := range []string{msg.Text, msg.Caption} {
-		for _, tok := range tiktokURLRe.FindAllString(m, -1) {
-			core := strings.TrimRight(tok, trailingPunct)
-			if u, err := url.Parse(ensureScheme(core)); err == nil && isTikTokHost(u.Host) {
+		for _, sub := range tiktokURLRe.FindAllStringSubmatch(m, -1) {
+			if len(sub) < 2 {
+				continue
+			}
+			core := strings.TrimRight(sub[1], trailingPunct)
+			if validTikTokURL(core) {
 				return true, core
 			}
 		}
@@ -149,13 +182,17 @@ func tiktokDecision(msg *telego.Message) (act bool, tiktokURL string) {
 var ytdlpDownload = downloadTikTokViaYtDlp
 
 // downloadTikTok resolves photo posts or downloads videos, mirror first.
-// A successful photo resolution never reaches the yt-dlp video fallback.
+// A successful photo resolution or a permanent size rejection never reaches
+// the yt-dlp video fallback.
 func downloadTikTok(ctx context.Context, rawURL, workDir string) (tiktokPost, error) {
 	mctx, cancel := context.WithTimeout(ctx, mirrorDownloadTimeout)
 	defer cancel()
 	post, mirrorErr := downloadFromMirror(mctx, tiktokCommentHTTPClient, rawURL, workDir)
 	if mirrorErr == nil {
 		return post, nil
+	}
+	if errors.Is(mirrorErr, errVideoTooLarge) {
+		return tiktokPost{}, mirrorErr
 	}
 	path, dlpErr := ytdlpDownload(ctx, rawURL, workDir)
 	if dlpErr == nil {
@@ -176,6 +213,15 @@ func downloadTikTokViaYtDlp(ctx context.Context, rawURL, workDir string) (string
 
 // --- Middleware ----------------------------------------------------------
 
+// ttSlot bounds concurrent TikTok downloads in the 256 MiB container so a
+// burst of TikTok links cannot spawn unbounded yt-dlp processes; overflow
+// links are queued for /flush.
+var ttSlot = make(chan struct{}, 2)
+
+// tiktokCommentTimeout bounds the wall-clock duration of one comment scan
+// and delivery so a slow upstream never keeps a goroutine alive indefinitely.
+const tiktokCommentTimeout = 90 * time.Second
+
 // tiktokReposter is the supergroup middleware. It mirrors youtubeSanitizer
 // structurally but runs the heavy download+upload asynchronously so it
 // never stalls the sequential update loop (same lesson as welcome GIF).
@@ -188,8 +234,13 @@ func tiktokReposter(a *App) th.Handler {
 		// Comment permalinks are also video URLs: quote the comment instead
 		// of replaying the video.
 		if act, videoURL, commentID := tiktokCommentDecision(msg); act {
+			if !claimContent(thctx) {
+				return thctx.Next(update)
+			}
 			shared.Go(a.log, "tiktok-comment", func() {
-				processTikTokComment(context.Background(), a.sanitizerSender(), a.log,
+				ctx, cancel := context.WithTimeout(context.Background(), tiktokCommentTimeout)
+				defer cancel()
+				processTikTokComment(ctx, a.sanitizerSender(), a.log,
 					tiktokCommentHTTPClient, a.repReactor, a.tiktokVideos, msg, videoURL, commentID)
 			})
 			return thctx.Next(update)
@@ -198,34 +249,49 @@ func tiktokReposter(a *App) th.Handler {
 		if !act {
 			return thctx.Next(update)
 		}
-		// Short links (vm./vt.) may hide a comment permalink behind their
-		// redirect (the app's share button on a comment produces exactly
-		// that). Resolve first, then dispatch: comment quote or video
-		// replay. Fire-and-forget either way - context.Background() is
-		// mandatory, the per-update ctx is cancelled when the handler
-		// returns.
-		if isTikTokShortLink(tiktokURL) {
-			snd := a.sanitizerSender()
-			shared.Go(a.log, "tiktok-shortlink", func() {
-				ctx := context.Background()
-				if final := resolveTikTokURL(ctx, tiktokCommentHTTPClient, tiktokURL); final != "" {
-					if videoURL, commentID, ok := tiktokCommentIDFromURL(final); ok {
-						processTikTokComment(ctx, snd, a.log, tiktokCommentHTTPClient, a.repReactor, a.tiktokVideos, msg, videoURL, commentID)
-						return
-					}
-					// Pass the resolved long URL so the video id can be
-					// extracted for the repost index.
-					processTikTok(ctx, snd, a.log, a.deferredQ, a.tiktokVideos, a.repReactor, msg, final, "")
-					return
-				}
-				processTikTok(ctx, snd, a.log, a.deferredQ, a.tiktokVideos, a.repReactor, msg, tiktokURL, "")
-			})
+		if !claimContent(thctx) {
 			return thctx.Next(update)
 		}
-		shared.Go(a.log, "tiktok", func() {
-			processTikTok(context.Background(), a.sanitizerSender(), a.log,
-				a.deferredQ, a.tiktokVideos, a.repReactor, msg, tiktokURL, "")
-		})
+		snd := a.sanitizerSender()
+		select {
+		case ttSlot <- struct{}{}:
+			// Short links (vm./vt.) may hide a comment permalink behind their
+			// redirect (the app's share button on a comment produces exactly
+			// that). Resolve first, then dispatch: comment quote or video
+			// replay. Fire-and-forget either way - context.Background() is
+			// mandatory, the per-update ctx is cancelled when the handler
+			// returns.
+			if isTikTokShortLink(tiktokURL) {
+				shared.Go(a.log, "tiktok-shortlink", func() {
+					defer func() { <-ttSlot }()
+					ctx := context.Background()
+					if final := resolveTikTokURL(ctx, tiktokShortlinkHTTPClient, tiktokURL); final != "" && validTikTokURL(final) {
+						if videoURL, commentID, ok := tiktokCommentIDFromURL(final); ok {
+							cctx, cancel := context.WithTimeout(ctx, tiktokCommentTimeout)
+							defer cancel()
+							processTikTokComment(cctx, snd, a.log, tiktokCommentHTTPClient, a.repReactor, a.tiktokVideos, msg, videoURL, commentID)
+							return
+						}
+						// Pass the resolved long URL so the video id can be
+						// extracted for the repost index.
+						processTikTok(ctx, snd, a.log, a.deferredQ, a.tiktokVideos, a.repReactor, msg, final, "")
+						return
+					}
+					processTikTok(ctx, snd, a.log, a.deferredQ, a.tiktokVideos, a.repReactor, msg, tiktokURL, "")
+				})
+				return thctx.Next(update)
+			}
+			shared.Go(a.log, "tiktok", func() {
+				defer func() { <-ttSlot }()
+				processTikTok(context.Background(), snd, a.log,
+					a.deferredQ, a.tiktokVideos, a.repReactor, msg, tiktokURL, "")
+			})
+		default:
+			shared.Go(a.log, "tiktok-defer", func() {
+				enqueueRepostOrFail(context.Background(), snd, a.log, a.deferredQ, msg,
+					storage.DeferredTikTok, tiktokURL)
+			})
+		}
 		return thctx.Next(update)
 	}
 }
@@ -271,6 +337,11 @@ func processTikTok(
 	if videoPath == "" {
 		post, err = downloadTikTok(ctx, tiktokURL, workDir)
 		if err != nil {
+			if errors.Is(err, errVideoTooLarge) {
+				log.Info("tiktok: video too large, declining", "chat_id", chatID, "url", tiktokURL, "error", err)
+				sendDecline(ctx, snd, log, chatID, msgID, msg.MessageThreadID, publicPureFailure(), "tiktok: decline note send failed")
+				return
+			}
 			log.Warn("tiktok: download failed, queuing", "chat_id", chatID, "url", tiktokURL, "error", err)
 			enqueueRepostOrFail(ctx, snd, log, queue, msg, storage.DeferredTikTok, tiktokURL)
 			return
@@ -291,13 +362,13 @@ func processTikTok(
 		if rawCaption == "" {
 			rawCaption = msg.Text
 		}
-		sent, out, err = repostVideoTail(ctx, snd, log, owners, msg.From, chatID, msgID, post.VideoPath,
+		sent, out, err = repostVideoTail(ctx, snd, log, owners, msg.From, chatID, msgID, msg.MessageThreadID, post.VideoPath,
 			repostCaption(msg.From.Username, msg.From.FirstName, rawCaption), "tiktok")
 	}
 	switch out {
 	case repostPermanent:
 		log.Warn("tiktok: post rejected; leaving original intact", "chat_id", chatID, "error", err)
-		sendDecline(ctx, snd, log, chatID, msgID, publicPureFailure(), "tiktok: decline note send failed")
+		sendDecline(ctx, snd, log, chatID, msgID, msg.MessageThreadID, publicPureFailure(), "tiktok: decline note send failed")
 		return
 	case repostTransient:
 		log.Warn("tiktok: post failed transiently, queuing", "chat_id", chatID, "error", err)
@@ -343,6 +414,12 @@ func tryTikTokExport(
 
 	post, err := downloadTikTok(ctx, url, workDir)
 	if err != nil {
+		if errors.Is(err, errVideoTooLarge) {
+			log.Info("tiktok flush: video too large, dropping job",
+				"chat_id", chatID, "url", url, "error", err)
+			sendDecline(ctx, snd, log, chatID, msgID, threadID, publicPureFailure(), "tiktok: decline note send failed")
+			return nil
+		}
 		return fmt.Errorf("download: %w", err)
 	}
 	owner := &telego.User{ID: userID, Username: username, FirstName: firstName}
@@ -359,14 +436,14 @@ func tryTikTokExport(
 		if !ffprobeHasAudio(post.VideoPath) {
 			return fmt.Errorf("no audio stream")
 		}
-		sent, out, tailErr = repostVideoTail(ctx, snd, log, owners, owner, chatID, msgID,
+		sent, out, tailErr = repostVideoTail(ctx, snd, log, owners, owner, chatID, msgID, threadID,
 			post.VideoPath, repostCaption(username, firstName, caption), "tiktok flush")
 	}
-	if out == repostPermanent && (len(post.Images) > 0 || isAPIPermanent(tailErr)) {
-		// Unsupported posts and API refusals cannot succeed on another flush.
+	if out == repostPermanent {
+		// Unsupported posts, oversized files, and 4xx API refusals cannot succeed on another flush.
 		log.Info("tiktok flush: post permanently rejected, dropping job",
 			"chat_id", chatID, "url", url, "error", tailErr)
-		sendDecline(ctx, snd, log, chatID, msgID, publicPureFailure(), "tiktok: decline note send failed")
+		sendDecline(ctx, snd, log, chatID, msgID, threadID, publicPureFailure(), "tiktok: decline note send failed")
 		return nil
 	}
 	if tailErr != nil {
@@ -382,7 +459,7 @@ func tryTikTokExport(
 			vid = tiktokVideoID(url)
 		}
 		if vid == "" {
-			if final := resolveTikTokURL(ctx, tiktokCommentHTTPClient, url); final != "" {
+			if final := resolveTikTokURL(ctx, tiktokShortlinkHTTPClient, url); final != "" && validTikTokURL(final) {
 				vid = tiktokVideoID(final)
 			}
 		}

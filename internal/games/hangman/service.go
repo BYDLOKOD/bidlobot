@@ -7,6 +7,7 @@ import (
 	"math/rand"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -45,6 +46,7 @@ type GuessOutcome struct {
 // Service owns the round lifecycle. It does not parse Telegram messages;
 // the handler extracts the single-letter argument.
 type Service struct {
+	mu    sync.Mutex
 	store Store
 	rnd   *rand.Rand
 	log   *slog.Logger
@@ -89,6 +91,9 @@ func (s *Service) Start(ctx context.Context, absChatID int64, now time.Time) (*S
 	} else {
 		now = now.UTC()
 	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
 	existing, err := s.store.GetRound(ctx, absChatID)
 	if err != nil && err != ErrNotFound {
@@ -139,6 +144,9 @@ func (s *Service) Guess(ctx context.Context, absChatID int64, raw string) (*Gues
 		return nil, ErrBadLetter
 	}
 	letter = NormalizeLetter(letter)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
 	round, err := s.store.GetRound(ctx, absChatID)
 	if err == ErrNotFound {

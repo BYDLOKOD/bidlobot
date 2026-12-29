@@ -22,17 +22,24 @@ type bufferEntry struct {
 }
 
 // Buffer is the live accumulation layer. It copies stats.Buffer's proven
-// design verbatim: a mutex-guarded pending map, a periodic atomic
-// swap+flush, additive re-merge on flush error, and DB+buffer merged
-// reads so the in-progress month is never stale. Each live message is
-// Add-ed exactly once, so no dedup is needed here.
+// design: a mutex-guarded pending map, flushMu.RWMutex preventing read
+// drops during flush, periodic atomic swap+flush, additive re-merge on
+// flush error, and tracked background goroutines so Stop() guarantees
+// zero DB writers remain before store.Close().
 type Buffer struct {
+	flushMu sync.RWMutex
 	mu      sync.Mutex
 	pending map[FlushKey]*bufferEntry
 	store   Store
 	log     *slog.Logger
-	ticker  *time.Ticker
-	stopCh  chan struct{}
+
+	runMu    sync.Mutex
+	started  bool
+	doneCh   chan struct{}
+	stopCh   chan struct{}
+	stopOnce sync.Once
+	stopped  bool           // protected by mu; prevents spawning eager goroutines after Stop
+	bgWG     sync.WaitGroup // tracks eager first-Add SetLiveTrackStart goroutines
 
 	// liveStart tracks the earliest live message ts per chat so the
 	// flush can persist MonthState.LiveTrackStart (the boundary), and
@@ -64,15 +71,17 @@ func (b *Buffer) Add(s Sample) {
 	}
 	// Persist LiveTrackStart eagerly on the FIRST message for a chat
 	// (atomic, off the hot path) so the boundary survives even if the
-	// process dies before the first flush. Fired at most once per chat
-	// per process and written with the first-seen ts; the flush then
-	// keeps the running minimum, so an earlier message seen later still
-	// lowers the boundary.
-	if !b.liveStartKick[s.AbsChatID] {
+	// process dies before the first flush. Tracked by bgWG so Stop()
+	// waits for it before store.Close().
+	if !b.stopped && !b.liveStartKick[s.AbsChatID] {
 		b.liveStartKick[s.AbsChatID] = true
 		chat, ts := s.AbsChatID, s.TS
+		b.bgWG.Add(1)
 		go func() {
-			if err := b.store.SetLiveTrackStart(context.Background(), chat, ts); err != nil {
+			defer b.bgWG.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := b.store.SetLiveTrackStart(ctx, chat, ts); err != nil {
 				b.log.Warn("monthstats: eager live-track boundary persist failed",
 					"chat_id", chat, "error", err)
 			}
@@ -113,19 +122,33 @@ func (b *Buffer) Add(s Sample) {
 }
 
 func (b *Buffer) Run(ctx context.Context, interval time.Duration) {
-	b.ticker = time.NewTicker(interval)
+	b.runMu.Lock()
+	if b.started {
+		b.runMu.Unlock()
+		return
+	}
+	b.started = true
+	doneCh := make(chan struct{})
+	b.doneCh = doneCh
+	b.runMu.Unlock()
+
+	ticker := time.NewTicker(interval)
 	go func() {
+		defer close(doneCh)
+		defer ticker.Stop()
 		for {
 			select {
-			case <-b.ticker.C:
+			case <-ticker.C:
 				b.flush(ctx)
 			case <-b.stopCh:
-				b.ticker.Stop()
-				b.flush(ctx)
+				finalCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				b.flush(finalCtx)
+				cancel()
 				return
 			case <-ctx.Done():
-				b.ticker.Stop()
-				b.flush(ctx)
+				finalCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				b.flush(finalCtx)
+				cancel()
 				return
 			}
 		}
@@ -155,17 +178,16 @@ func toDelta(key FlushKey, e *bufferEntry) *FlushDelta {
 	}
 }
 
-// flush: lock -> swap pending -> unlock -> store.Flush. On error the
-// deltas are merged back additively (longest = max, firstSeen = min) so
-// nothing is lost, exactly like stats.Buffer.flush.
+// flush: flushMu.Lock -> swap pending under mu -> store.Flush. On error
+// the deltas are merged back additively (longest = max, firstSeen = min)
+// so nothing is lost.
 func (b *Buffer) flush(ctx context.Context) {
+	b.flushMu.Lock()
+	defer b.flushMu.Unlock()
+
 	b.mu.Lock()
 	toFlush := b.pending
 	b.pending = make(map[FlushKey]*bufferEntry)
-	// Every chat's running minimum, not just the ones whose boundary has
-	// never been written: the eager first-Add persist may have stored a
-	// later ts, and only this flush can correct it downward. The store
-	// makes a repeat of the same boundary a no-op.
 	starts := make(map[int64]time.Time, len(b.liveStart))
 	for c, t := range b.liveStart {
 		starts[c] = t
@@ -210,12 +232,6 @@ func (b *Buffer) flush(ctx context.Context) {
 		return
 	}
 
-	// Flush succeeded: persist the boundary via the atomic single-txn
-	// setter, which keeps the EARLIEST timestamp. A read-modify-write
-	// here could clobber the boundary back to zero, and the setter itself
-	// refuses to move it later, so replaying the same minimum costs one
-	// no-op transaction. Non-fatal on error (retried next flush; the
-	// first-Add goroutine is the other backstop).
 	for chat, earliest := range starts {
 		if err := b.store.SetLiveTrackStart(ctx, chat, earliest); err != nil {
 			b.log.Warn("monthstats: live-track boundary persist failed",
@@ -224,11 +240,23 @@ func (b *Buffer) flush(ctx context.Context) {
 	}
 }
 
+// Stop signals the background flush loop to exit with a final flush and
+// waits for both the flush loop and any eager LiveTrackStart goroutines.
 func (b *Buffer) Stop() {
-	select {
-	case b.stopCh <- struct{}{}:
-	default:
+	b.mu.Lock()
+	b.stopped = true
+	b.mu.Unlock()
+
+	b.stopOnce.Do(func() {
+		close(b.stopCh)
+	})
+	b.runMu.Lock()
+	doneCh := b.doneCh
+	b.runMu.Unlock()
+	if doneCh != nil {
+		<-doneCh
 	}
+	b.bgWG.Wait()
 }
 
 // Flush forces an immediate synchronous flush (used on graceful shutdown
@@ -238,6 +266,9 @@ func (b *Buffer) Flush() { b.flush(context.Background()) }
 // GetMergedMonth returns the month's MonthMeta + user rows with the live
 // buffer overlaid, so the in-progress month is never stale.
 func (b *Buffer) GetMergedMonth(ctx context.Context, absChatID int64, month string) (*MonthMeta, []MonthUserStat, error) {
+	b.flushMu.RLock()
+	defer b.flushMu.RUnlock()
+
 	meta, users, err := b.store.GetMonth(ctx, absChatID, month)
 	if err != nil {
 		return nil, nil, err
@@ -298,6 +329,9 @@ func (b *Buffer) GetMergedMonth(ctx context.Context, absChatID int64, month stri
 // ListMergedMonths returns every month with data in DB or the live
 // buffer, ascending.
 func (b *Buffer) ListMergedMonths(ctx context.Context, absChatID int64) ([]string, error) {
+	b.flushMu.RLock()
+	defer b.flushMu.RUnlock()
+
 	months, err := b.store.ListMonths(ctx, absChatID)
 	if err != nil {
 		return nil, err

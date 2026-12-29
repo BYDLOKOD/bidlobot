@@ -28,6 +28,7 @@
 package tgclient
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -65,6 +66,7 @@ const (
 // Client is the fully wrapped Telegram bot client. Construct with [New].
 type Client struct {
 	bot         *telego.Bot
+	apiServer   string
 	richCaller  telegoapi.Caller
 	limiter     *ratelimit.Limiter
 	retryPolicy retry.Policy
@@ -79,8 +81,11 @@ type Client struct {
 // would defeat the point of the wrapper.
 type Config struct {
 	Bot *telego.Bot
+	// APIServer overrides the Bot API base URL for rich-message calls.
+	// Empty defaults to https://api.telegram.org.
+	APIServer string
 	// RichCaller supplies the transport for Bot API methods absent from telego.
-	// nil uses the context-bounded standard HTTP caller.
+	// nil uses a timeout-bounded standard HTTP caller.
 	RichCaller  telegoapi.Caller
 	Limiter     *ratelimit.Limiter
 	RetryPolicy retry.Policy
@@ -116,6 +121,7 @@ func New(cfg Config) (*Client, error) {
 	media.MaxTransportAttempts = mediaMaxTransportAttempts
 	return &Client{
 		bot:         cfg.Bot,
+		apiServer:   cfg.APIServer,
 		richCaller:  cfg.RichCaller,
 		limiter:     cfg.Limiter,
 		retryPolicy: policy,
@@ -181,6 +187,9 @@ func (c *Client) runWritePolicy(
 		if apiErr.ErrorCode != 400 || apiErr.Parameters == nil || apiErr.Parameters.MigrateToChatID == 0 {
 			return err
 		}
+		if migrateApply == nil || abs == 0 {
+			return err
+		}
 
 		// Migration redirect: rewrite DB and rebuild request.
 		newSigned := apiErr.Parameters.MigrateToChatID
@@ -204,21 +213,43 @@ func (c *Client) runWritePolicy(
 	return fmt.Errorf("tgclient: migration loop exceeded for method %s", method)
 }
 
+// seekableBytesReader wraps a byte slice as both telegoapi.NamedReader
+// and io.Seeker so in-memory uploads (such as welcome.mp4) rewind cleanly
+// before every retry or migration replay.
+type seekableBytesReader struct {
+	*bytes.Reader
+	name string
+}
+
+func (s *seekableBytesReader) Name() string { return s.name }
+
+// SeekableBytesFile returns a telego.InputFile backed by an io.Seeker
+// over data so tgclient's upload retry rewind works across attempts.
+func SeekableBytesFile(name string, data []byte) telego.InputFile {
+	return telego.InputFile{
+		File: &seekableBytesReader{
+			Reader: bytes.NewReader(data),
+			name:   name,
+		},
+	}
+}
+
 // rewindUploadBody positions a file-backed upload body back at its start.
-//
-// telego streams the body into the multipart part exactly once
-// (telegoapi/request_constructor.go: io.Copy(wr, file)), so an attempt that
-// reuses the reader of a failed one uploads an empty part. Telegram answers
-// that with 400 "Bad Request: file must be non-empty", a class the retry
-// ladder does not retry, which turns one transient network fault into a lost
-// upload. Every media wrapper rewinds before each attempt.
+// Rejects non-seekable readers permanently so a retry can never silently
+// upload an empty body and elicit Telegram's 400 "file must be non-empty".
 func rewindUploadBody(file telego.InputFile) error {
-	seeker, ok := file.File.(io.Seeker)
-	if !ok {
+	if file.File == nil {
 		return nil
 	}
+	seeker, ok := file.File.(io.Seeker)
+	if !ok {
+		return retry.Permanent(errors.New("tgclient: upload file must implement io.Seeker"))
+	}
 	_, err := seeker.Seek(0, io.SeekStart)
-	return err
+	if err != nil {
+		return retry.Permanent(err)
+	}
+	return nil
 }
 
 // rewindUploadFiles rewinds the media body plus any optional file-backed
@@ -274,7 +305,10 @@ func (c *Client) SendMessage(ctx context.Context, params *telego.SendMessagePara
 			msg = m
 			return nil
 		},
-		func(newSigned int64) { params.ChatID = telego.ChatID{ID: newSigned} },
+		func(newSigned int64) {
+			params.ChatID = telego.ChatID{ID: newSigned}
+			params.ReplyParameters = nil
+		},
 	)
 	return msg, err
 }
@@ -296,7 +330,10 @@ func (c *Client) SendDice(ctx context.Context, params *telego.SendDiceParams) (*
 			msg = m
 			return nil
 		},
-		func(newSigned int64) { params.ChatID = telego.ChatID{ID: newSigned} },
+		func(newSigned int64) {
+			params.ChatID = telego.ChatID{ID: newSigned}
+			params.ReplyParameters = nil
+		},
 	)
 	return msg, err
 }
@@ -317,7 +354,10 @@ func (c *Client) SendPoll(ctx context.Context, params *telego.SendPollParams) (*
 			msg = m
 			return nil
 		},
-		func(newSigned int64) { params.ChatID = telego.ChatID{ID: newSigned} },
+		func(newSigned int64) {
+			params.ChatID = telego.ChatID{ID: newSigned}
+			params.ReplyParameters = nil
+		},
 	)
 	return msg, err
 }
@@ -343,7 +383,10 @@ func (c *Client) SendPhoto(ctx context.Context, params *telego.SendPhotoParams) 
 			msg = m
 			return nil
 		},
-		func(newSigned int64) { params.ChatID = telego.ChatID{ID: newSigned} },
+		func(newSigned int64) {
+			params.ChatID = telego.ChatID{ID: newSigned}
+			params.ReplyParameters = nil
+		},
 	)
 	return msg, err
 }
@@ -367,7 +410,10 @@ func (c *Client) SendVideo(ctx context.Context, params *telego.SendVideoParams) 
 			msg = m
 			return nil
 		},
-		func(newSigned int64) { params.ChatID = telego.ChatID{ID: newSigned} },
+		func(newSigned int64) {
+			params.ChatID = telego.ChatID{ID: newSigned}
+			params.ReplyParameters = nil
+		},
 	)
 	return msg, err
 }
@@ -391,7 +437,10 @@ func (c *Client) SendAnimation(ctx context.Context, params *telego.SendAnimation
 			msg = m
 			return nil
 		},
-		func(newSigned int64) { params.ChatID = telego.ChatID{ID: newSigned} },
+		func(newSigned int64) {
+			params.ChatID = telego.ChatID{ID: newSigned}
+			params.ReplyParameters = nil
+		},
 	)
 	return msg, err
 }
@@ -415,7 +464,10 @@ func (c *Client) SendDocument(ctx context.Context, params *telego.SendDocumentPa
 			msg = m
 			return nil
 		},
-		func(newSigned int64) { params.ChatID = telego.ChatID{ID: newSigned} },
+		func(newSigned int64) {
+			params.ChatID = telego.ChatID{ID: newSigned}
+			params.ReplyParameters = nil
+		},
 	)
 	return msg, err
 }
@@ -441,22 +493,32 @@ func (c *Client) SendMediaGroup(ctx context.Context, params *telego.SendMediaGro
 			msgs = m
 			return nil
 		},
-		func(newSigned int64) { params.ChatID = telego.ChatID{ID: newSigned} },
+		func(newSigned int64) {
+			params.ChatID = telego.ChatID{ID: newSigned}
+			params.ReplyParameters = nil
+		},
 	)
 	return msgs, err
 }
 
 // CopyMessage wraps telego.Bot.CopyMessage. A copy is a server-side
 // operation (no upload), but it is chat-visible traffic so it shares
-// the per-chat rate budget like every other public send. On migration
-// both the target ChatID and - when copying within the same chat - the
-// matching source FromChatID are rewritten to the new chat id.
+// the per-chat rate budget like every other public send. On same-chat
+// migration both ChatID and FromChatID are rewritten; cross-chat copies
+// skip auto-migration because migrate_to_chat_id is ambiguous between
+// source and destination.
 func (c *Client) CopyMessage(ctx context.Context, params *telego.CopyMessageParams) (*telego.MessageID, error) {
 	if params == nil {
 		return nil, errors.New("tgclient: nil params")
 	}
-	oldTarget := params.ChatID.ID
-	oldFrom := params.FromChatID.ID
+	var migrateFn func(int64)
+	if params.FromChatID.ID == params.ChatID.ID {
+		migrateFn = func(newSigned int64) {
+			params.ChatID = telego.ChatID{ID: newSigned}
+			params.FromChatID = telego.ChatID{ID: newSigned}
+			params.ReplyParameters = nil
+		}
+	}
 	var id *telego.MessageID
 	err := c.runWrite(ctx, params.ChatID.ID, "copyMessage",
 		func(ctx context.Context) error {
@@ -467,12 +529,7 @@ func (c *Client) CopyMessage(ctx context.Context, params *telego.CopyMessagePara
 			id = mid
 			return nil
 		},
-		func(newSigned int64) {
-			params.ChatID = telego.ChatID{ID: newSigned}
-			if oldFrom == oldTarget {
-				params.FromChatID = telego.ChatID{ID: newSigned}
-			}
-		},
+		migrateFn,
 	)
 	return id, err
 }
@@ -483,7 +540,13 @@ func (c *Client) CopyMessages(ctx context.Context, params *telego.CopyMessagesPa
 	if params == nil {
 		return nil, errors.New("tgclient: nil params")
 	}
-	sameChat := params.FromChatID.ID == params.ChatID.ID
+	var migrateFn func(int64)
+	if params.FromChatID.ID == params.ChatID.ID {
+		migrateFn = func(newSigned int64) {
+			params.ChatID = telego.ChatID{ID: newSigned}
+			params.FromChatID = telego.ChatID{ID: newSigned}
+		}
+	}
 	var ids []telego.MessageID
 	err := c.runWrite(ctx, params.ChatID.ID, "copyMessages",
 		func(ctx context.Context) error {
@@ -494,12 +557,7 @@ func (c *Client) CopyMessages(ctx context.Context, params *telego.CopyMessagesPa
 			ids = copied
 			return nil
 		},
-		func(newSigned int64) {
-			params.ChatID = telego.ChatID{ID: newSigned}
-			if sameChat {
-				params.FromChatID = telego.ChatID{ID: newSigned}
-			}
-		},
+		migrateFn,
 	)
 	return ids, err
 }

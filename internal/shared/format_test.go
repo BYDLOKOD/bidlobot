@@ -1,6 +1,7 @@
 package shared
 
 import (
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +17,8 @@ func TestFormatNumber(t *testing.T) {
 		{1000, "1,000"},
 		{12847, "12,847"},
 		{1000000, "1,000,000"},
+		{-1234, "-1,234"},
+		{math.MinInt64, "-9,223,372,036,854,775,808"},
 	}
 	for _, tt := range tests {
 		got := FormatNumber(tt.n)
@@ -70,5 +73,11 @@ func TestUserDisplayFull(t *testing.T) {
 	}
 	if strings.ContainsRune(UserDisplayFull("alice", "Alice"), '@') {
 		t.Fatal("UserDisplayFull must never emit a literal @-mention")
+	}
+	if got := UserDisplay("", "@victim"); strings.Contains(got, "@victim") {
+		t.Fatalf("UserDisplay left raw @victim mention in FirstName: %q", got)
+	}
+	if got := UserDisplayFull("@alice", "Hi @bob"); strings.Contains(got, "@alice") || strings.Contains(got, "@bob") {
+		t.Fatalf("UserDisplayFull left raw @mention: %q", got)
 	}
 }

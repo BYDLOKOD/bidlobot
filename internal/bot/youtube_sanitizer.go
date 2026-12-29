@@ -32,9 +32,11 @@ var youtubeHosts = map[string]struct{}{
 	"music.youtube.com":    {},
 }
 
-// Bare/scheme-less YouTube links in plain text; stops at whitespace and
-// excludes angle/paren wrappers.
-var urlScanRe = regexp.MustCompile(`(?i)\b((?:https?://|www\.|m\.)?(?:[a-z0-9-]+\.)*(?:youtube\.com|youtu\.be|youtube-nocookie\.com)\b[^\s<>"')\]]*)`)
+// Bare/scheme-less YouTube links in plain text, anchored on text
+// delimiters so a YouTube host embedded inside another URL's path or
+// query is not matched; stops at whitespace and excludes angle/paren
+// wrappers.
+var urlScanRe = regexp.MustCompile(`(?i)(?:^|[\s<>"'(\[])((?:https?://|www\.|m\.)?(?:[a-z0-9-]+\.)*(?:youtube\.com|youtu\.be|youtube-nocookie\.com)(?:[:/?#][^\s<>"')\]]*)?)`)
 
 // Trailing sentence punctuation stripped from scanned tokens.
 const trailingPunct = ".,!?;:"
@@ -100,8 +102,10 @@ type youtubeMediaSender interface {
 func youtubeSanitizer(a *App) th.Handler {
 	return func(thctx *th.Context, update telego.Update) error {
 		if act, plan := sanitizeDecision(update.Message); act {
-			handleSanitize(thctx.Context(), a.youtubeCopySender(), a.log,
-				update.Message, plan)
+			if claimContent(thctx) {
+				handleSanitize(thctx.Context(), a.youtubeCopySender(), a.log,
+					update.Message, plan)
+			}
 		}
 		return thctx.Next(update)
 	}
@@ -147,9 +151,9 @@ func youtubeSenderName(u *telego.User) string {
 		return ""
 	}
 	if u.Username != "" {
-		return u.Username
+		return shared.DefuseMentions(strings.TrimPrefix(u.Username, "@"))
 	}
-	return u.FirstName
+	return shared.DefuseMentions(u.FirstName)
 }
 
 // attributeYouTubePost prepends the sender attribution line to the

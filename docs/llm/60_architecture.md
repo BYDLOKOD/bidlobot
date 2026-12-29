@@ -11,7 +11,7 @@ touches:
   - internal/testutil/
   - internal/text/
 written: 2026-05-14
-updated: 2026-11-26
+updated: 2026-12-29
 ---
 
 # Architecture
@@ -26,8 +26,6 @@ removed in caa8f55).
 ```
 cmd/
   bidlobot/        production entrypoint; wires everything below
-  bidlobot-backup/ online bbolt backup (db.View + WriteTo)
-  probe/           one-shot getMe; verifies BotFather config
 
 internal/
   bot/
@@ -38,33 +36,30 @@ internal/
     captcha.go         new-member captcha wiring (opt-in)
     deferred.go        /flush per-user retry queue
     summarize.go       /summarize + /итог handler
-    youtube_sanitizer.go  YT si= strip (copy-then-delete, entity-preserving)
-    repost_common.go      shared repost pipeline: sender gate, yt-dlp ladder, upload-then-delete tail, deferred queue
-    tiktok_repost.go      TikTok video repost (mirror -> yt-dlp)
+    youtube_sanitizer.go  YT si=/is= strip (copy-then-delete, entity-preserving)
+    repost_common.go      shared repost pipeline: SSRF clients, content claim, yt-dlp ladder, upload-then-delete tail, deferred queue
+    tiktok_repost.go      TikTok video/photo repost (mirror -> yt-dlp, bounded ttSlot)
     tiktok_source.go      tikwm mirror: resolve + stream the MP4
-    instagram_repost.go   Instagram reel/post repost (yt-dlp only)
-    xpost.go              X/Twitter sidecar client
+    tiktok_comment.go     TikTok comment quote pipeline
+    instagram_repost.go   Instagram reel/post repost (yt-dlp only, igSlot)
+    xpost.go              X/Twitter FixTweet API single-message repost (xpostSlot)
     referral.go           referral catalog UX
     reputation.go         praise/roast/rep economy
+    rep_reaction.go       👍/👎/🤡 reaction-to-rep batcher
     games*.go             game registry + handlers (dice/battle/quiz/...)
-    inline.go             read-only inline catalog (stats/games/help)
+    inline.go             read-only inline catalog + inactivity/professions menus
     cooldown.go           per-user per-command flood gate
-    callback.go           legacy v1: dispatcher catch-all
     failure_catalog.go    randomized Russian decline phrases
   domain/
     membership/  Member + Chat upserts; activity truth source
     birthday/    daily profile birth-date greeting; 48h marker lifecycle
     stats/       lifetime counters + daily + Russian display
     monthstats/  per-calendar-month nominations engine
-    moderation/  warning store (legacy, no surface feeds it)
-    cleanup/     inactive query + ban+unban kicker (drives gracekick)
-    gracekick/   daily tag->grace->kick lifecycle (idle: no seeding cmd)
-    pending/     TTL-bound action store (legacy)
     captcha/     math challenge lifecycle + welcome animation
-    summarize/   RAM ring buffer + OMP/Pi runner
+    summarize/   RAM ring buffer + OMP/Pi runner (Setpgid/filteredEnv)
     referral/    referral matching/validation
     reputation/  balance economy rules
-  games/           dice / battle / duel / guess / hangman / quiz ...
+  games/           dice / battle / duel / guess / hangman / quiz
   shared/          admin cache, target resolve, format
   shared/safe.go   Go(): panic-safe background goroutine launcher
   shared/ratelimit per-chat outgoing token bucket
@@ -72,7 +67,7 @@ internal/
   shared/tgclient  composed wrapper: migration -> retry -> rate-limit;
                    standard sends plus server-side copy and the
                    rich-message slideshow sender (photos + audio)
-  storage/         bbolt repos + key conventions + migration
+  storage/         bbolt repos + key conventions + additive migration
   testutil/        MockAPI + recorder + update factories
   text/            user-facing Russian strings (single source)
 ```
@@ -98,12 +93,13 @@ internal/
 |   revoke flow)                                          |
 |                                                         |
 |  PUBLIC (supergroupPredicate):                          |
-|   games routes (slash + callbacks)                      |
 |   passive observers, in order:                          |
 |     membership -> stats count -> rep author index       |
-|     -> summarize recorder                               |
-|   content middlewares, in order:                        |
-|     youtubeSanitizer -> tiktokReposter -> xpostReposter |
+|     -> professions observer -> summarize recorder       |
+|   content claim guard + middlewares, in order:          |
+|     contentClaimMiddleware -> youtubeSanitizer ->       |
+|     tiktokReposter -> instagramReposter -> xpostReposter|
+|   games routes (slash + callbacks, after observers)     |
 |   cooldown-gated commands: /stats /flush /help          |
 |     /summarize+/итог /refs /refreg /refreport           |
 |   InlineService -> catalog + native member menus       |
@@ -114,8 +110,8 @@ internal/
 |   my_chat_member  -> admission gate + onboarding        |
 |   chat_member     -> membership + captcha               |
 |  callbacks (order matters):                             |
-|   captcha (cap:) -> referral (rf:) -> owner chats (oc:) |
-|     -> v1: dispatcher catch-all                         |
+|   quiz/trivia (g1:) -> inline menus (ina:/pro:) ->      |
+|     captcha (cap:) -> referral (rf:) -> owner (oc:)   |
 +---------------------------------------------------------+
                             ^
                    telegohandler.BotHandler
@@ -123,14 +119,17 @@ internal/
                    long-poll / GetUpdates
 ```
 
-Middleware order in `routes.go:41-149` (root `loggingHandler`
-first): `privateGroup` (/help /start /chats) and `sgGroup`
-(supergroup). `sgGroup.Use` chain = `membershipMessageMiddleware` ->
-`statsCountHandler` -> `summarizeRecorder` (if wired) ->
-`youtubeSanitizer` -> `tiktokReposter` -> `xpostReposter`. The
-observers MUST see the original human message before the sanitizer
-deletes+reposts it. Game routes register before the observers so their
-slash commands and callbacks coexist.
+Middleware order in `routes.go` (root `loggingHandler` first):
+`privateGroup` (/help /start /chats) and `sgGroup` (supergroup).
+`sgGroup.Use` chain = `membershipMessageMiddleware` ->
+`statsCountHandler` -> `repAuthorIndexMiddleware` -> professions observer ->
+`summarizeRecorder` -> `contentClaimMiddleware` -> `youtubeSanitizer` ->
+`tiktokReposter` -> `instagramReposter` -> `xpostReposter`. The
+observers MUST see the original human message before content middlewares
+replace it, and `registerGameRoutes` runs AFTER all `sgGroup.Use(...)`
+observers so slash commands are observed uniformly. `contentClaimMiddleware`
+ensures a multi-platform message is claimed/deleted by at most one content
+middleware.
 
 App-level middleware in `Run`: `recoverMiddleware` (outermost - a panic
 in any route below becomes a log record instead of a dead process),
@@ -153,12 +152,12 @@ Side-effect axes:
   own `context.Background()` because the update loop is sequential and a
   synchronous multi-hundred-KB upload would stall every member's update.
   These are deliberately NOT in `App.inFlight` (best-effort; shutdown may
-  lose one). Summarize IS tracked (app context + deadline, must finish
-  inside the shutdown budget).
-- The legacy `v1:` callback dispatcher still uses the raw bot; it is
-  per-tap, low volume, and no surface feeds it destructive pendings
-  (nothing creates them anymore - dead surface, kept for the game
-  callbacks that share the catch-all).
+  lose one). Summarize and `/flush` workers ARE tracked so shutdown drains
+  them cleanly inside `ShutdownTimeout`.
+- Callbacks are routed by disjoint prefix predicates (`g1:` quiz/trivia,
+  `ina:` inactivity menu, `pro:` professions menu, `cap:` captcha,
+  `rf:` referrals, `oc:` owner chats); there is no legacy catch-all
+  dispatcher.
 
 ## bbolt schema (`storage/bolt.go`)
 
@@ -174,14 +173,10 @@ Side-effect axes:
 | `stats_month` / `stats_month_idx` | month counters | per-(chat, "YYYY-MM", user) |
 | `stats_month_state` / `stats_month_summary` | per-chat | import HWM, sealed months, memoized HTML |
 | `stats_month_imported_ids` | per-chat | dedupe set (import path) |
-| `warnings` | `w:{uuid}` | `moderation.Warning` JSON (legacy) |
-| `warns_by_target` | `wt:<absChatID>:<targetUserID>:<uuid>` | secondary index |
-| `pending_actions` | `pa:<16-hex>` | `pending.Action` JSON (legacy) |
-| `dice_leaderboard`, `quiz_leaderboard` | per-chat | game leaderboards |
+| `dice_leaderboard`, `quiz_leaderboard`, `guess_round`, `guess_wins`, `hangman_round` | per-chat | game state and leaderboards |
 | `reputation` | `r:<absChatID>:<userID>` | `{balance}` |
 | `captcha` | `cc:<id>` | challenge |
 | `captcha_user_idx` | `ccu:<absChatID>:<userID>` | active challenge lookup |
-| `gracekick` | per-chat | campaign records (idle) |
 | `referral_services` | `rfs:<absChatID>:<svcID>` | service |
 | `referral_services_name_idx` | `rfsn:<absChatID>:<name>` | name -> service ID |
 | `referrals` | `rf:<absChatID>:<refID>` | referral |
@@ -193,13 +188,14 @@ Side-effect axes:
 | `professions` | `c:<absChatID>` | JSON entries with a profession name and stable Telegram user IDs |
 | `profession_stacks` | `mc:<absChatID>:<userID>` | JSON list of canonical technology names |
 
-`dm_sessions` was removed with the DM console (caa8f55). Buckets
-created idempotently in `storage.NewBoltStore`. `MigrateChatID`
-rekeys stats/members/chats/warnings/monthstats/dailystats/birthday
-greet markers/referrals;
-**known gap**: reputation, captcha, deferred_jobs, admission_attempts,
-gracekick and game leaderboards are NOT rekeyed on group->supergroup
-migration (documented, not silently handled).
+`dm_sessions`, `warnings`, `warns_by_target`, `pending_actions`, and
+`gracekick` were removed with the retired moderation/cleanup surfaces.
+Active buckets are created idempotently in `storage.NewBoltStore`.
+`MigrateChatID` snapshots cursors before mutating and additively
+migrates all chat-scoped buckets (stats, members, chats, monthstats,
+dailystats, birthday markers, referrals, reputation, captcha + index,
+deferred_jobs, game leaderboards/rounds, inactivity, professions,
+profession_stacks, and clears stale tiktok_videos).
 
 ## Key invariants
 
@@ -207,14 +203,13 @@ migration (documented, not silently handled).
    user only from an observed event. No import path anymore (removed
    caa8f55).
 2. **Reactions count for the legacy activity lifecycle, not the inline inactivity list.** The inline list reads `LastMessageAt` only.
-3. **No moderation surface.** No public or DM moderation commands
-   exist; the legacy `v1:` dispatcher is a dead path. Do not
-   reintroduce public moderation, advertise it in
+3. **No moderation surface.** No public or DM moderation commands exist.
+   Do not reintroduce public moderation, advertise it in
    `helpSupergroup`/`setCommands` group scope, or route destructive
    actions through inline (inline posts publicly).
-4. **Content middlewares are repost-then-delete (YT, TikTok,
-   Instagram) or add-only (xpost)**, never delete-first. A failed
-   repost leaves the original intact.
+4. **Content middlewares are repost-then-delete (YT, TikTok, Instagram,
+   xpost)**, never delete-first. A failed repost (or unconfirmed
+   `MessageID <= 0`) leaves the original intact.
 5. **No third-party pings.** No user-triggered command emits
    `@handle` / `tg://user?id=` / `text_mention` for a third party;
    attribution headers render inert display names, and quoted message
@@ -226,20 +221,22 @@ migration (documented, not silently handled).
    LeaveChat + owner DM notice (bounded to 2 per actor).
 7. **Cooldown is self-evicting.** Per-(user,command) gate sweeps
    entries older than 10m every 5m - bounded memory.
-8. **Workers respect app context.** Gracekick tick, deferred GC,
-   pending GC, captcha sweep, birthday check, and summarize take App's
-   signal context; `App.Stop()` waits `inFlight` up to
-   `ShutdownTimeout` (10s).
+8. **Workers respect app context.** Deferred GC, captcha sweep, birthday
+   check, `/flush` workers, and summarize take bounded contexts / `inFlight`;
+   `App.Stop()` waits `inFlight` up to `ShutdownTimeout` (10s), cancels
+   pending battle timers, flushes reaction-rep batches and stats/monthstats
+   buffers, and closes the health server before `main` closes bbolt.
 9. **Heavy sends never block the loop.** Fire-and-forget
    `context.Background()` goroutines for media uploads/downloads, always
-   launched through `shared.Go` so a panic in one is contained.
+   launched through `shared.Go` behind bounded concurrency slots
+   (`ttSlot`=2, `igSlot`=1, `xpostSlot`=1) and SSRF-hardened HTTP clients.
 10. **Privacy + admin guard inputs.** Without `setprivacy: disabled`
     the sanitizer/reposters/summarize recorder never see message
-    content; `cmd/probe` reports the flag.
+    content; startup logs report `can_read_all`.
 
 ## Subscription set
 
-`AllowedUpdates` (`app.go:116-125`): `message`, `callback_query`,
+`AllowedUpdates` (`app.go`): `message`, `callback_query`,
 `my_chat_member` (admission + onboarding), `chat_member` (membership +
 captcha), `message_reaction` (membership + battle + reputation report),
 `inline_query`. No `edited_message`, no `chat_join_request`.
@@ -248,12 +245,10 @@ captcha), `message_reaction` (membership + battle + reputation report),
 
 | Goroutine | Period | Notes |
 |-----------|--------|-------|
-| stats buffer flush | 60s | lifetime counters |
-| month buffer flush | 60s | monthly nominations |
-| pending GC | 1 min | legacy TTL store |
-| deferred GC | 10 min | 48h TTL jobs |
-| daily gracekick tick | `CLEANUP_DAILY_AT` UTC | idle (no seeding command) |
-| captcha sweep | min(timeout/3, 30s), >=5s | kicks unanswered challenges |
+| stats buffer flush | 60s | lifetime counters; stopped + flushed on `App.Stop()` |
+| month buffer flush | 60s | monthly nominations; stopped + flushed on `App.Stop()` |
+| deferred GC | 10 min | 48h TTL jobs; tracked in `inFlight` |
+| captcha sweep | min(timeout/3, 30s), >=5s | kicks unanswered challenges; tracked in `inFlight` |
 | birthday check | daily 10:00 MSK | `BIRTHDAY_ENABLED`; startup catch-up 10:00-20:00; tracked in `inFlight` |
 | health server | - | /health + /livez + /version |
 
@@ -334,4 +329,4 @@ replies.
 | New background sweep | `app.go` Run() goroutine; share `App.inFlight` if it must block shutdown |
 | New daily job | `internal/domain/<name>/` service + `App.Attach<Name>` + a tracked goroutine in `app.go` Run |
 | New /health probe | `health.go` healthChecker |
-| New callback family | `routes.go` BEFORE the `v1:` catch-all; narrow predicate first |
+| New callback family | `routes.go` with a unique prefix predicate (`ina:`, `pro:`, `cap:`, `rf:`, `oc:`, `g1:`) |

@@ -264,3 +264,46 @@ func TestServiceRecordMyChatMemberPreservesInstalledAt(t *testing.T) {
 		t.Fatalf("InstalledAt must persist t1, got %v", c.InstalledAt)
 	}
 }
+
+func TestRecordMessagePreservesPrivilegedStatuses(t *testing.T) {
+	ctx := context.Background()
+	t1 := time.Now().UTC()
+	t2 := t1.Add(time.Minute)
+
+	cases := []struct {
+		name   string
+		member telego.ChatMember
+		want   membership.Status
+	}{
+		{"admin", &telego.ChatMemberAdministrator{User: telego.User{ID: 10, Username: "adm", FirstName: "Adm"}}, membership.StatusAdministrator},
+		{"creator", &telego.ChatMemberOwner{User: telego.User{ID: 11, Username: "own", FirstName: "Own"}}, membership.StatusCreator},
+		{"restricted", &telego.ChatMemberRestricted{User: telego.User{ID: 12, Username: "res", FirstName: "Res"}, IsMember: true}, membership.StatusRestricted},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, repo := newSvc(t)
+			if err := svc.RecordChatMember(ctx, telego.ChatMemberUpdated{
+				Chat:          telego.Chat{ID: -100, Type: telego.ChatTypeSupergroup},
+				Date:          t1.Unix(),
+				NewChatMember: tc.member,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			u := tc.member.MemberUser()
+			if err := svc.RecordMessage(ctx, 100, &u, t2); err != nil {
+				t.Fatal(err)
+			}
+			got, err := repo.GetMember(ctx, u.ID, 100)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Status != tc.want {
+				t.Fatalf("RecordMessage downgraded status from %s to %s", tc.want, got.Status)
+			}
+			if got.MessageCount != 1 {
+				t.Fatalf("expected MessageCount=1, got %d", got.MessageCount)
+			}
+		})
+	}
+}

@@ -72,6 +72,18 @@ func (s *Service) Months(ctx context.Context, absChatID int64) (string, error) {
 	return b.String(), nil
 }
 
+// isValidMonth checks strict "YYYY-MM" format (7 ASCII chars, month 01..12).
+func isValidMonth(m string) bool {
+	if len(m) != 7 || m[4] != '-' {
+		return false
+	}
+	t, err := time.Parse("2006-01", m)
+	if err != nil {
+		return false
+	}
+	return t.Format("2006-01") == m
+}
+
 // MonthReport returns the rendered nominations board for one month.
 // month "" defaults to the last complete month (or the current one if no
 // prior month exists).
@@ -82,6 +94,8 @@ func (s *Service) MonthReport(ctx context.Context, absChatID int64, month string
 		if err != nil {
 			return "", err
 		}
+	} else if !isValidMonth(month) {
+		return "Неверный формат месяца. Используйте <code>ГГГГ-ММ</code>, например <code>/stats month 2026-04</code>.", nil
 	}
 	cur := s.currentMonth()
 
@@ -111,14 +125,18 @@ func (s *Service) MonthReport(ctx context.Context, absChatID int64, month string
 	if err != nil {
 		return "", err
 	}
-	html := s.render(ctx, absChatID, month, meta, users, false)
-	if perr := s.store.PutSummary(ctx, &MonthSummary{
-		AbsChatID: absChatID, Month: month, HTML: html,
-		BuiltAt: s.now().UTC(), SchemaVer: SummarySchemaVer,
-	}); perr != nil {
-		s.log.Warn("monthstats summary memoize failed", "error", perr, "chat", absChatID, "month", month)
+	rendered := s.render(ctx, absChatID, month, meta, users, false)
+	// Do not memoize empty months so probing arbitrary past YYYY-MM strings
+	// cannot pollute stats_month_summary.
+	if len(users) > 0 && meta != nil && meta.TotalMsgs > 0 {
+		if perr := s.store.PutSummary(ctx, &MonthSummary{
+			AbsChatID: absChatID, Month: month, HTML: rendered,
+			BuiltAt: s.now().UTC(), SchemaVer: SummarySchemaVer,
+		}); perr != nil {
+			s.log.Warn("monthstats summary memoize failed", "error", perr, "chat", absChatID, "month", month)
+		}
 	}
-	return html, nil
+	return rendered, nil
 }
 
 func (s *Service) defaultMonth(ctx context.Context, absChatID int64) (string, error) {
@@ -190,6 +208,33 @@ func (s *Service) section(ctx context.Context, b *strings.Builder, abs int64, ti
 	}
 }
 
+// maxReportUTF16 keeps rendered monthly HTML safely inside Telegram's
+// 4096-character sendMessage limit with margin for a truncation footer.
+const maxReportUTF16 = 4000
+
+func utf16Len(s string) int {
+	n := 0
+	for _, r := range s {
+		if r >= 0x10000 {
+			n += 2
+		} else {
+			n++
+		}
+	}
+	return n
+}
+
+func appendBounded(dst *strings.Builder, block string, truncated *bool) {
+	if *truncated || block == "" {
+		return
+	}
+	if utf16Len(dst.String())+utf16Len(block) <= maxReportUTF16 {
+		dst.WriteString(block)
+		return
+	}
+	*truncated = true
+}
+
 func (s *Service) render(ctx context.Context, abs int64, month string, meta *MonthMeta, users []MonthUserStat, inProgress bool) string {
 	if meta == nil {
 		meta = &MonthMeta{AbsChatID: abs, Month: month}
@@ -199,7 +244,7 @@ func (s *Service) render(ctx context.Context, abs int64, month string, meta *Mon
 	if inProgress {
 		tag = " (идёт сейчас)"
 	}
-	fmt.Fprintf(&b, "<b>📊 Итоги месяца %s%s</b>\n", month, tag)
+	fmt.Fprintf(&b, "<b>📊 Итоги месяца %s%s</b>\n", html.EscapeString(month), tag)
 
 	if len(users) == 0 || meta.TotalMsgs == 0 {
 		b.WriteString("\nЗа этот месяц нет данных.")
@@ -219,32 +264,40 @@ func (s *Service) render(ctx context.Context, abs int64, month string, meta *Mon
 	fmt.Fprintf(&b, "\nВсего сообщений: <b>%s</b>\nУникальных за период: <b>%d</b> (из них 20+ сообщений: <b>%d</b>)\n",
 		shared.FormatNumber(meta.TotalMsgs), active, twentyPlus)
 
-	s.section(ctx, &b, abs, "Самый срущий автор", users,
-		func(u MonthUserStat) int64 { return u.MsgCount }, meta.TotalMsgs, true, false)
-	s.section(ctx, &b, abs, "Самый срущий автор по длине сообщения", users,
-		func(u MonthUserStat) int64 { return u.RuneCount }, meta.TotalRunes, true, false)
+	var truncated bool
+	appendSection := func(title string, metric func(MonthUserStat) int64, total int64, withPct, zerosDrop bool) {
+		if truncated {
+			return
+		}
+		var sb strings.Builder
+		s.section(ctx, &sb, abs, title, users, metric, total, withPct, zerosDrop)
+		appendBounded(&b, sb.String(), &truncated)
+	}
 
-	if meta.LongestRunes > 0 {
+	appendSection("Самый срущий автор", func(u MonthUserStat) int64 { return u.MsgCount }, meta.TotalMsgs, true, false)
+	appendSection("Самый срущий автор по длине сообщения", func(u MonthUserStat) int64 { return u.RuneCount }, meta.TotalRunes, true, false)
+
+	if meta.LongestRunes > 0 && !truncated {
 		name := s.displayFor(ctx, abs, meta.LongestUserID) // already HTML-safe
 		ex := html.EscapeString(meta.LongestExcerpt)
 		cut := ""
 		if !meta.LongestFull {
 			cut = " <i>(обрезано)</i>"
 		}
-		fmt.Fprintf(&b, "\n<b>Самое длинное сообщение</b>\n%s - %s символов%s\n<blockquote>%s</blockquote>\n",
+		block := fmt.Sprintf("\n<b>Самое длинное сообщение</b>\n%s - %s символов%s\n<blockquote>%s</blockquote>\n",
 			name, shared.FormatNumber(meta.LongestRunes), cut, ex)
+		appendBounded(&b, block, &truncated)
 	}
 
-	s.section(ctx, &b, abs, "Самый кодирующий автор", users,
-		func(u MonthUserStat) int64 { return u.Code }, 0, false, true)
-	s.section(ctx, &b, abs, "Самый емоджинутый автор", users,
-		func(u MonthUserStat) int64 { return u.CustomEmoji }, 0, false, true)
-	s.section(ctx, &b, abs, "Самый тегающий автор", users,
-		func(u MonthUserStat) int64 { return u.Mention }, 0, false, true)
-	s.section(ctx, &b, abs, "Говорящие с ботами", users,
-		func(u MonthUserStat) int64 { return u.BotCommand }, 0, false, true)
-	s.section(ctx, &b, abs, "Самый курсористый тип", users,
-		func(u MonthUserStat) int64 { return u.KeywordCount }, 0, false, true)
+	appendSection("Самый кодирующий автор", func(u MonthUserStat) int64 { return u.Code }, 0, false, true)
+	appendSection("Самый емоджинутый автор", func(u MonthUserStat) int64 { return u.CustomEmoji }, 0, false, true)
+	appendSection("Самый тегающий автор", func(u MonthUserStat) int64 { return u.Mention }, 0, false, true)
+	appendSection("Говорящие с ботами", func(u MonthUserStat) int64 { return u.BotCommand }, 0, false, true)
+	appendSection("Самый курсористый тип", func(u MonthUserStat) int64 { return u.KeywordCount }, 0, false, true)
+
+	if truncated {
+		b.WriteString("\n<i>…отчёт сокращён из-за лимита Telegram</i>")
+	}
 
 	return b.String()
 }

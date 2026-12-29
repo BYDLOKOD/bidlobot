@@ -90,7 +90,7 @@ var (
 	xpostStatusRe = regexp.MustCompile(`^/(?:([A-Za-z0-9_]+)/status|i/web/status)/([0-9]+)/?$`)
 
 	xpostSlot       = make(chan struct{}, 1)
-	xpostHTTPClient = &http.Client{Timeout: 90 * time.Second}
+	xpostHTTPClient = newSafeHTTPClient(90*time.Second, isAllowedXPostHost)
 
 	// xpostMediaHosts is the allowlist for media the bot downloads
 	// itself (tweet videos, fallback photo downloads). Anything the
@@ -102,6 +102,15 @@ var (
 		"pic.x.com":       {},
 	}
 )
+
+func isAllowedXPostHost(host string) bool {
+	h := strings.ToLower(host)
+	if h == "api.fxtwitter.com" {
+		return true
+	}
+	_, ok := xpostMediaHosts[h]
+	return ok
+}
 
 // xpostTweetResponse is the subset of the FixTweet payload the repost
 // needs. Unknown fields are ignored by encoding/json.
@@ -208,6 +217,9 @@ func xpostReposter(a *App) th.Handler {
 		if !act {
 			return thctx.Next(update)
 		}
+		if !claimContent(thctx) {
+			return thctx.Next(update)
+		}
 
 		snd := a.sanitizerSender()
 		select {
@@ -218,7 +230,7 @@ func xpostReposter(a *App) th.Handler {
 			})
 		default:
 			shared.Go(a.log, "xpost-decline", func() {
-				sendDecline(context.Background(), snd, a.log, msg.Chat.ID, msg.GetMessageID(), publicPureFailure(), "xpost: decline note send failed")
+				sendDecline(context.Background(), snd, a.log, msg.Chat.ID, msg.GetMessageID(), msg.MessageThreadID, publicPureFailure(), "xpost: decline note send failed")
 			})
 		}
 		return thctx.Next(update)
@@ -242,11 +254,12 @@ func processXPost(
 ) {
 	chatID := msg.Chat.ID
 	messageID := msg.GetMessageID()
+	threadID := msg.MessageThreadID
 
 	tweet, err := fetchXPostTweet(ctx, client, apiBase, postURL)
 	if err != nil {
 		log.Warn("xpost: metadata fetch failed", "chat_id", chatID, "message_id", messageID, "error", err)
-		sendDecline(ctx, snd, log, chatID, messageID, publicPureFailure(), "xpost: decline note send failed")
+		sendDecline(ctx, snd, log, chatID, messageID, threadID, publicPureFailure(), "xpost: decline note send failed")
 		return
 	}
 
@@ -255,7 +268,7 @@ func processXPost(
 	workDir, err := os.MkdirTemp("", "bidlobot-xpost-")
 	if err != nil {
 		log.Warn("xpost: temp dir failed", "chat_id", chatID, "message_id", messageID, "error", err)
-		sendDecline(ctx, snd, log, chatID, messageID, publicPureFailure(), "xpost: decline note send failed")
+		sendDecline(ctx, snd, log, chatID, messageID, threadID, publicPureFailure(), "xpost: decline note send failed")
 		return
 	}
 	defer os.RemoveAll(workDir)
@@ -272,14 +285,14 @@ func processXPost(
 		captionLimit = telegoTextLimit
 	}
 	caption := buildXPostCaption(
-		shared.UserDisplay(msg.From.Username, msg.From.FirstName),
+		plainUserDisplay(msg.From.Username, msg.From.FirstName),
 		stripXPostLinks(msg.Text+msg.Caption),
 		tweet.AuthorName, tweet.AuthorHandle, tweet.Text, tweet.URL, captionLimit,
 	)
-	sent, sendErr := sendXPostMessage(ctx, snd, client, workDir, chatID, caption, items)
+	sent, sendErr := sendXPostMessage(ctx, snd, client, workDir, chatID, threadID, caption, items)
 	if sendErr != nil {
 		log.Warn("xpost: send failed; leaving original intact", "chat_id", chatID, "message_id", messageID, "error", sendErr)
-		sendDecline(ctx, snd, log, chatID, messageID, publicPureFailure(), "xpost: decline note send failed")
+		sendDecline(ctx, snd, log, chatID, messageID, threadID, publicPureFailure(), "xpost: decline note send failed")
 		return
 	}
 
@@ -382,6 +395,10 @@ func buildXPostItems(
 		})
 	}
 	for i, video := range tweet.Videos {
+		if len(items) >= xpostMaxAlbumItems {
+			log.Warn("xpost: album full, skipping remaining videos", "kept", xpostMaxAlbumItems, "skipped_videos", len(tweet.Videos)-i)
+			break
+		}
 		mediaURL, ok := pickXPostVideoVariant(video)
 		if !ok {
 			log.Warn("xpost: video exceeds upload cap, skipping", "video_index", i+1, "duration_s", video.Duration)
@@ -447,7 +464,7 @@ func pickXPostVideoVariant(video xpostVideo) (string, bool) {
 // path, enforcing the upload cap while streaming.
 func downloadXPostMedia(ctx context.Context, client *http.Client, mediaURL, path string) error {
 	parsed, err := url.Parse(mediaURL)
-	if err != nil || parsed.Scheme != "https" {
+	if err != nil || parsed.Scheme != "https" || parsed.User != nil {
 		return fmt.Errorf("invalid media URL")
 	}
 	if _, ok := xpostMediaHosts[strings.ToLower(parsed.Hostname())]; !ok {
@@ -497,83 +514,100 @@ func getXPost(ctx context.Context, client *http.Client, requestURL string) (*htt
 // sendXPostMessage delivers the repost as exactly one message: a text
 // message, a single photo/video, or a mixed album. URL photos that
 // Telegram refuses to fetch fall back to one download+upload retry.
-// Returns the sent messages for owner attribution - their topic is the
-// one Telegram put them in, and these sends pass no message_thread_id.
+// threadID preserves forum topic placement.
 func sendXPostMessage(
 	ctx context.Context,
 	snd youtubeMediaSender,
 	client *http.Client,
 	workDir string,
 	chatID int64,
+	threadID int,
 	caption string,
 	items []telego.InputMedia,
 ) ([]sentMessage, error) {
 	switch {
 	case len(items) == 0:
 		m, err := snd.SendMessage(ctx, &telego.SendMessageParams{
-			ChatID: telego.ChatID{ID: chatID},
-			Text:   caption,
+			ChatID:          telego.ChatID{ID: chatID},
+			MessageThreadID: threadID,
+			Text:            caption,
 		})
 		if err != nil {
 			return nil, err
 		}
-		return []sentMessage{sentMessageOf(m)}, nil
+		return confirmSentMessage(m)
 
 	case len(items) == 1:
-		sent, err := sendXPostSingle(ctx, snd, chatID, caption, items[0])
+		sent, err := sendXPostSingle(ctx, snd, chatID, threadID, caption, items[0])
 		if err == nil {
 			return sent, nil
 		}
-		if local, ok := materializeXPostItem(ctx, client, workDir, items[0]); ok {
-			return sendXPostSingle(ctx, snd, chatID, caption, local)
+		if local, closer, ok := materializeXPostItem(ctx, client, workDir, items[0]); ok {
+			defer closer.Close()
+			return sendXPostSingle(ctx, snd, chatID, threadID, caption, local)
 		}
 		return nil, err
 
 	default:
 		setXPostCaption(items[0], caption)
 		sent, err := snd.SendMediaGroup(ctx, &telego.SendMediaGroupParams{
-			ChatID: telego.ChatID{ID: chatID},
-			Media:  items,
+			ChatID:          telego.ChatID{ID: chatID},
+			MessageThreadID: threadID,
+			Media:           items,
 		})
 		if err == nil {
-			return sentMessagesOf(sent), nil
+			if confirmed, cerr := confirmSentMessages(sent); cerr == nil {
+				return confirmed, nil
+			} else {
+				err = cerr
+			}
 		}
-		if local, ok := materializeXPostItems(ctx, client, workDir, items); ok {
+		if local, closers, ok := materializeXPostItems(ctx, client, workDir, items); ok {
+			defer func() {
+				for _, f := range closers {
+					f.Close()
+				}
+			}()
 			setXPostCaption(local[0], caption)
 			sent, err2 := snd.SendMediaGroup(ctx, &telego.SendMediaGroupParams{
-				ChatID: telego.ChatID{ID: chatID},
-				Media:  local,
+				ChatID:          telego.ChatID{ID: chatID},
+				MessageThreadID: threadID,
+				Media:           local,
 			})
 			if err2 == nil {
-				return sentMessagesOf(sent), nil
+				if confirmed, cerr := confirmSentMessages(sent); cerr == nil {
+					return confirmed, nil
+				}
 			}
 		}
 		return nil, err
 	}
 }
 
-func sendXPostSingle(ctx context.Context, snd youtubeMediaSender, chatID int64, caption string, item telego.InputMedia) ([]sentMessage, error) {
+func sendXPostSingle(ctx context.Context, snd youtubeMediaSender, chatID int64, threadID int, caption string, item telego.InputMedia) ([]sentMessage, error) {
 	switch m := item.(type) {
 	case *telego.InputMediaPhoto:
 		sent, err := snd.SendPhoto(ctx, &telego.SendPhotoParams{
-			ChatID:  telego.ChatID{ID: chatID},
-			Photo:   m.Media,
-			Caption: caption,
+			ChatID:          telego.ChatID{ID: chatID},
+			MessageThreadID: threadID,
+			Photo:           m.Media,
+			Caption:         caption,
 		})
 		if err != nil {
 			return nil, err
 		}
-		return []sentMessage{sentMessageOf(sent)}, nil
+		return confirmSentMessage(sent)
 	case *telego.InputMediaVideo:
 		sent, err := snd.SendVideo(ctx, &telego.SendVideoParams{
-			ChatID:  telego.ChatID{ID: chatID},
-			Video:   m.Media,
-			Caption: caption,
+			ChatID:          telego.ChatID{ID: chatID},
+			MessageThreadID: threadID,
+			Video:           m.Media,
+			Caption:         caption,
 		})
 		if err != nil {
 			return nil, err
 		}
-		return []sentMessage{sentMessageOf(sent)}, nil
+		return confirmSentMessage(sent)
 	default:
 		return nil, fmt.Errorf("unsupported album item %T", item)
 	}
@@ -590,30 +624,38 @@ func setXPostCaption(item telego.InputMedia, caption string) {
 
 // materializeXPostItem rewrites one URL-photo item into a downloaded
 // file item (used when Telegram could not fetch the URL itself). Returns
-// ok=false for non-URL items and download failures.
-func materializeXPostItem(ctx context.Context, client *http.Client, workDir string, item telego.InputMedia) (telego.InputMedia, bool) {
+// ok=false for non-URL items and download failures; caller closes closer.
+func materializeXPostItem(ctx context.Context, client *http.Client, workDir string, item telego.InputMedia) (telego.InputMedia, *os.File, bool) {
 	photo, ok := item.(*telego.InputMediaPhoto)
 	if !ok || photo.Media.URL == "" {
-		return nil, false
+		return nil, nil, false
 	}
 	path := filepath.Join(workDir, fmt.Sprintf("x-photo-%d.jpg", time.Now().UnixNano()))
 	if err := downloadXPostMedia(ctx, client, photo.Media.URL, path); err != nil {
-		return nil, false
+		return nil, nil, false
 	}
 	file, err := os.Open(path)
 	if err != nil {
-		return nil, false
+		return nil, nil, false
 	}
 	return &telego.InputMediaPhoto{
 		Type:  telego.MediaTypePhoto,
 		Media: telego.InputFile{File: file},
-	}, true
+	}, file, true
 }
 
 // materializeXPostItems is the album-wide variant: every URL photo is
-// downloaded, file-based items are passed through untouched.
-func materializeXPostItems(ctx context.Context, client *http.Client, workDir string, items []telego.InputMedia) ([]telego.InputMedia, bool) {
+// downloaded, file-based items are passed through untouched. On partial
+// failure all already-opened files are closed; on success caller closes
+// every file in closers.
+func materializeXPostItems(ctx context.Context, client *http.Client, workDir string, items []telego.InputMedia) ([]telego.InputMedia, []*os.File, bool) {
 	local := make([]telego.InputMedia, 0, len(items))
+	var closers []*os.File
+	closeAll := func() {
+		for _, f := range closers {
+			f.Close()
+		}
+	}
 	for i, item := range items {
 		photo, ok := item.(*telego.InputMediaPhoto)
 		if !ok || photo.Media.URL == "" {
@@ -622,18 +664,21 @@ func materializeXPostItems(ctx context.Context, client *http.Client, workDir str
 		}
 		path := filepath.Join(workDir, fmt.Sprintf("x-photo-%d.jpg", i))
 		if err := downloadXPostMedia(ctx, client, photo.Media.URL, path); err != nil {
-			return nil, false
+			closeAll()
+			return nil, nil, false
 		}
 		file, err := os.Open(path)
 		if err != nil {
-			return nil, false
+			closeAll()
+			return nil, nil, false
 		}
+		closers = append(closers, file)
 		local = append(local, &telego.InputMediaPhoto{
 			Type:  telego.MediaTypePhoto,
 			Media: telego.InputFile{File: file},
 		})
 	}
-	return local, true
+	return local, closers, true
 }
 
 // fetchXPostTweet resolves a status URL through the FixTweet API and
@@ -733,6 +778,10 @@ func stripXPostLinks(text string) string {
 // line are always kept; the tweet text is truncated; the user's own text
 // is dropped entirely before the tweet text is cut.
 func buildXPostCaption(senderDisplay, userText, authorName, handle, tweetText, postURL string, limit int) string {
+	senderDisplay = shared.DefuseMentions(senderDisplay)
+	userText = shared.DefuseMentions(userText)
+	authorName = shared.DefuseMentions(authorName)
+	tweetText = shared.DefuseMentions(tweetText)
 	userBlock := msgXPostHeaderPrefix + senderDisplay
 	if userText != "" {
 		userBlock += "\n" + userText
@@ -742,7 +791,7 @@ func buildXPostCaption(senderDisplay, userText, authorName, handle, tweetText, p
 		if authorLine != "" {
 			authorLine += " "
 		}
-		authorLine += "(@" + handle + ")"
+		authorLine += "(@" + "\u2060" + strings.TrimPrefix(handle, "@") + ")"
 	}
 
 	body := func(userBlock, text string) string {
@@ -803,6 +852,9 @@ func truncateUTF16(s string, limit int) string {
 	}
 	if utf16Len(s) <= limit {
 		return s
+	}
+	if limit <= 3 {
+		return strings.Repeat(".", limit)
 	}
 	n := 0
 	for i, r := range s {

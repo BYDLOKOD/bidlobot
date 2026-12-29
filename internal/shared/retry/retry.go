@@ -30,10 +30,31 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"regexp"
 	"time"
 
 	"github.com/mymmrac/telego/telegoapi"
 )
+
+// permanentError marks a caller-identified non-retryable failure (such as
+// a post-Ok response decode error or a local body-rewind error) so Do
+// surfaces it immediately without repeating a side-effecting call.
+type permanentError struct {
+	err error
+}
+
+func (e *permanentError) Error() string { return e.err.Error() }
+func (e *permanentError) Unwrap() error { return e.err }
+
+// Permanent wraps err so retry.Do will not retry it.
+func Permanent(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &permanentError{err: err}
+}
+
+var bareHTTP5xxRe = regexp.MustCompile(`\binternal server error:\s*5\d\d\b`)
 
 // MaxServerErrorAttempts caps total attempts on 5xx so a long Telegram
 // outage cannot block a handler indefinitely. Four attempts at 1+2+4+8s
@@ -240,6 +261,10 @@ func classify(err error) decision {
 	if err == nil {
 		return decision{kind: kindNonRetryable}
 	}
+	var perm *permanentError
+	if errors.As(err, &perm) {
+		return decision{kind: kindNonRetryable}
+	}
 	var apiErr *telegoapi.Error
 	if errors.As(err, &apiErr) {
 		switch {
@@ -254,6 +279,11 @@ func classify(err error) decision {
 		default:
 			return decision{kind: kindNonRetryable}
 		}
+	}
+	// telegoapi.FastHTTPCaller and HTTPCaller return bare
+	// "internal server error: <5xx>" errors rather than *telegoapi.Error.
+	if bareHTTP5xxRe.MatchString(err.Error()) {
+		return decision{kind: kindServerError}
 	}
 	// A cancelled caller is not a transport fault: retrying it would only
 	// extend a shutdown or an expired handler.

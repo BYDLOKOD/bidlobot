@@ -664,7 +664,7 @@ func TestTryInstagramExportNoVideoDropsJob(t *testing.T) {
 
 	snd := &recYTSender{}
 	err := tryInstagramExport(context.Background(), snd, slog.New(slog.DiscardHandler), nil,
-		InstagramDownloadOptions{}, -100123, 42, 200,
+		InstagramDownloadOptions{}, -100123, 42, 0, 200,
 		"https://www.instagram.com/p/C8bXvT1J9yQ/", "alice", "Alice", "caption")
 
 	if err != nil {
@@ -689,7 +689,7 @@ func TestTryInstagramExportRetryableStaysQueued(t *testing.T) {
 
 	snd := &recYTSender{}
 	err := tryInstagramExport(context.Background(), snd, slog.New(slog.DiscardHandler), nil,
-		InstagramDownloadOptions{}, -100123, 42, 200,
+		InstagramDownloadOptions{}, -100123, 42, 0, 200,
 		"https://www.instagram.com/reel/C8bXvT1J9yQ/", "alice", "Alice", "caption")
 
 	if err == nil {
@@ -796,7 +796,7 @@ func TestDispatchInstagramSlotBusyQueues(t *testing.T) {
 	a := &App{sender: &recordMessageSender{}, log: testLogger(), deferredQ: q}
 
 	const wantURL = "https://www.instagram.com/share/BAa--6Jbwq"
-	a.dispatchInstagram(igTestMessage(wantURL))
+	a.dispatchInstagram(nil, igTestMessage(wantURL))
 
 	select {
 	case <-q.ch:
@@ -831,7 +831,7 @@ func TestDispatchInstagramFreeSlotDownloads(t *testing.T) {
 	snd := &recordMessageSender{}
 	a := &App{sender: snd, log: testLogger(), deferredQ: q}
 
-	a.dispatchInstagram(igTestMessage("https://www.instagram.com/reel/C8bXvT1J9yQ/"))
+	a.dispatchInstagram(nil, igTestMessage("https://www.instagram.com/reel/C8bXvT1J9yQ/"))
 
 	select {
 	case <-started:
@@ -879,7 +879,7 @@ func TestTryInstagramExport4xxDropsJob(t *testing.T) {
 	// 4xx: permanent -> one decline note, job dropped.
 	snd := &recYTSender{VideoErr: &telegoapi.Error{ErrorCode: 400, Description: "Bad Request: file is too big"}}
 	err := tryInstagramExport(context.Background(), snd, slog.New(slog.DiscardHandler), nil,
-		InstagramDownloadOptions{}, -100123, 42, 200, url, "alice", "Alice", "caption")
+		InstagramDownloadOptions{}, -100123, 42, 0, 200, url, "alice", "Alice", "caption")
 	if err != nil {
 		t.Fatalf("err = %v, want nil so the job is dropped", err)
 	}
@@ -890,7 +890,7 @@ func TestTryInstagramExport4xxDropsJob(t *testing.T) {
 	// Transport fault: replayable -> the caller keeps the job.
 	snd = &recYTSender{VideoErr: errors.New("fasthttp do request: timeout")}
 	err = tryInstagramExport(context.Background(), snd, slog.New(slog.DiscardHandler), nil,
-		InstagramDownloadOptions{}, -100123, 42, 200, url, "alice", "Alice", "caption")
+		InstagramDownloadOptions{}, -100123, 42, 0, 200, url, "alice", "Alice", "caption")
 	if err == nil {
 		t.Fatal("a transport send failure must keep the job")
 	}

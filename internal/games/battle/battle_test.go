@@ -148,16 +148,20 @@ func TestRegistrySetMessageIDsLookup(t *testing.T) {
 	r.Add(b)
 	r.SetMessageIDs("abc", 10, 20)
 
-	got, side, ok := r.LookupByMessageID(10)
+	got, side, ok := r.LookupByMessageID(100, 10)
 	if !ok || side != SideLeft || got != b {
 		t.Errorf("left lookup mismatch: %v %v %v", got, side, ok)
 	}
-	got, side, ok = r.LookupByMessageID(20)
+	got, side, ok = r.LookupByMessageID(100, 20)
 	if !ok || side != SideRight || got != b {
 		t.Errorf("right lookup mismatch: %v %v %v", got, side, ok)
 	}
-	if _, _, ok := r.LookupByMessageID(99); ok {
+	if _, _, ok := r.LookupByMessageID(100, 99); ok {
 		t.Error("unknown message ID must miss")
+	}
+	// Different chat with same message ID must miss (chat isolation).
+	if _, _, ok := r.LookupByMessageID(200, 10); ok {
+		t.Error("different chat with same message ID must miss")
 	}
 }
 
@@ -168,10 +172,10 @@ func TestRegistrySetMessageIDsRebindRemovesOld(t *testing.T) {
 	r.SetMessageIDs("abc", 10, 20)
 	r.SetMessageIDs("abc", 11, 21)
 
-	if _, _, ok := r.LookupByMessageID(10); ok {
+	if _, _, ok := r.LookupByMessageID(100, 10); ok {
 		t.Error("old left ID should no longer resolve")
 	}
-	if _, _, ok := r.LookupByMessageID(11); !ok {
+	if _, _, ok := r.LookupByMessageID(100, 11); !ok {
 		t.Error("new left ID should resolve")
 	}
 }
@@ -185,7 +189,7 @@ func TestRegistryRemove(t *testing.T) {
 	if r.Get("abc") != nil {
 		t.Error("Get must return nil after Remove")
 	}
-	if _, _, ok := r.LookupByMessageID(10); ok {
+	if _, _, ok := r.LookupByMessageID(100, 10); ok {
 		t.Error("LookupByMessageID must miss after Remove")
 	}
 	if r.Active() != 0 {
@@ -209,5 +213,41 @@ func TestRecordVoteIsConcurrencySafe(t *testing.T) {
 	r := b.Tally(time.Now())
 	if r.LeftVotes != N {
 		t.Errorf("expected %d left votes, got %d", N, r.LeftVotes)
+	}
+}
+
+func TestNewBattleCountsRunesNotBytes(t *testing.T) {
+	// 20 Cyrillic letters = 40 UTF-8 bytes, but <= MaxLabelLen (32 runes).
+	cyr := "ПрограммированиеГоЛа"
+	if _, err := NewBattle("cyr", 100, cyr, "Rust", time.Now(), 0); err != nil {
+		t.Fatalf("20-rune Cyrillic label should be accepted, got %v", err)
+	}
+}
+
+func TestRegistryEvictsOldestAtCapAndOverwritesSameID(t *testing.T) {
+	r := NewRegistry()
+	base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	for i := 0; i < maxActiveBattles; i++ {
+		id := time.Unix(int64(i+1), 0).UTC().Format(time.RFC3339Nano)
+		b, _ := NewBattle(id, 100, "go", "rust", base.Add(time.Duration(i)*time.Second), 0)
+		r.Add(b)
+	}
+	oldestID := time.Unix(1, 0).UTC().Format(time.RFC3339Nano)
+	// Overwriting an existing ID must NOT evict oldestID.
+	secondID := time.Unix(2, 0).UTC().Format(time.RFC3339Nano)
+	bDup, _ := NewBattle(secondID, 100, "go", "rust", base.Add(time.Hour), 0)
+	r.Add(bDup)
+	if r.Get(oldestID) == nil {
+		t.Fatal("overwriting an existing battle ID must not evict an unrelated oldest battle")
+	}
+
+	// Inserting a brand-new ID past cap must evict oldestID.
+	bNew, _ := NewBattle("new-over-cap", 100, "go", "rust", base.Add(2*time.Hour), 0)
+	r.Add(bNew)
+	if r.Active() != maxActiveBattles {
+		t.Fatalf("expected active=%d, got %d", maxActiveBattles, r.Active())
+	}
+	if r.Get(oldestID) != nil {
+		t.Fatal("oldest battle should have been evicted when cap was exceeded")
 	}
 }

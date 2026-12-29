@@ -286,3 +286,100 @@ func TestBufferFlushAtomicErrorDoesNotDuplicateLifetime(t *testing.T) {
 		t.Fatalf("expected 1 (no duplication after atomic flush failure), got %d", s.MessageCount)
 	}
 }
+
+func TestBufferGetMergedConcurrentWithIncrementNoRace(t *testing.T) {
+	store := newMockStore()
+	buf := NewBuffer(store, testLogger())
+	ctx := context.Background()
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 500; i++ {
+			buf.Increment(111, 100, time.Now())
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 500; i++ {
+			_, _ = buf.GetMerged(ctx, 111, 100)
+		}
+	}()
+	wg.Wait()
+}
+
+type blockingFlushStore struct {
+	*mockStore
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (b *blockingFlushStore) FlushAtomic(ctx context.Context, lifetime map[FlushKey]*FlushDelta, daily map[string]map[FlushKey]*FlushDelta) error {
+	b.once.Do(func() {
+		close(b.entered)
+		<-b.release
+	})
+	return b.mockStore.FlushAtomic(ctx, lifetime, daily)
+}
+
+func TestBufferGetMergedDuringFlushNoDrop(t *testing.T) {
+	base := newMockStore()
+	bs := &blockingFlushStore{
+		mockStore: base,
+		entered:   make(chan struct{}),
+		release:   make(chan struct{}),
+	}
+	buf := NewBuffer(bs, testLogger())
+	buf.Increment(111, 100, time.Now())
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		buf.Flush()
+	}()
+	<-bs.entered
+
+	// Read concurrently while FlushAtomic is blocked: must NOT see 0/ErrNotFound
+	// once flush releases, and never lose the delta.
+	gotCh := make(chan int64, 1)
+	go func() {
+		s, err := buf.GetMerged(context.Background(), 111, 100)
+		if err != nil {
+			gotCh <- -1
+			return
+		}
+		gotCh <- s.MessageCount
+	}()
+
+	time.Sleep(15 * time.Millisecond)
+	close(bs.release)
+	<-done
+
+	if cnt := <-gotCh; cnt != 1 {
+		t.Fatalf("GetMerged during flush returned %d, want 1 (delta invisible in flush window)", cnt)
+	}
+}
+
+func TestServiceChatOverviewEmptyRussian(t *testing.T) {
+	buf := NewBuffer(newMockStore(), testLogger())
+	svc := NewService(buf, nil)
+	out, err := svc.ChatOverview(context.Background(), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out == "<b>Chat Statistics</b>\nNo data yet." {
+		t.Fatalf("empty ChatOverview must be localized to Russian, got %q", out)
+	}
+}
+
+func BenchmarkStatsBufferIncrement(b *testing.B) {
+	buf := NewBuffer(newMockStore(), testLogger())
+	ts := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		buf.Increment(int64(i%100), 100, ts)
+	}
+}

@@ -10,11 +10,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"strconv"
 	"strings"
 
 	"github.com/mymmrac/telego"
 	"github.com/mymmrac/telego/telegoapi"
+
+	"github.com/veschin/bidlobot/internal/shared/retry"
 )
 
 // MaxSlideshowPhotos is the rich-message media attachment limit.
@@ -115,7 +118,7 @@ func (c *Client) SendSlideshow(ctx context.Context, p *SlideshowParams) (*telego
 	}
 	caller := c.richCaller
 	if caller == nil {
-		caller = telegoapi.DefaultHTTPCaller
+		caller = telegoapi.HTTPCaller{Client: &http.Client{Timeout: mediaCallTimeout}}
 	}
 	var sent *telego.Message
 	err = c.runWritePolicy(ctx, c.mediaPolicy, p.ChatID.ID, "sendRichMessage", func(ctx context.Context) error {
@@ -135,12 +138,23 @@ func (c *Client) SendSlideshow(ctx context.Context, p *SlideshowParams) (*telego
 		}
 		data, err := (telegoapi.DefaultConstructor{}).MultipartRequest(fields, files)
 		if err != nil {
-			return err
+			return retry.Permanent(err)
 		}
 		if body, ok := data.BodyStream.(io.Closer); ok {
 			defer body.Close()
 		}
-		response, err := caller.Call(ctx, "https://api.telegram.org/bot"+c.bot.Token()+"/sendRichMessage", data)
+		apiBase := strings.TrimRight(c.apiServer, "/")
+		if apiBase == "" {
+			if dl := c.bot.FileDownloadURL(""); dl != "" {
+				if prefix, _, ok := strings.Cut(dl, "/file/bot"); ok && prefix != "" {
+					apiBase = strings.TrimRight(prefix, "/")
+				}
+			}
+		}
+		if apiBase == "" {
+			apiBase = "https://api.telegram.org"
+		}
+		response, err := caller.Call(ctx, apiBase+"/bot"+c.bot.Token()+"/sendRichMessage", data)
 		if err != nil {
 			return &richTransportError{err, c.bot.Token()}
 		}
@@ -151,14 +165,14 @@ func (c *Client) SendSlideshow(ctx context.Context, p *SlideshowParams) (*telego
 			if response.Error != nil {
 				return response.Error
 			}
-			return errors.New("tgclient: rich-message request failed without API error")
+			return retry.Permanent(errors.New("tgclient: rich-message request failed without API error"))
 		}
 		var msg telego.Message
 		if err := json.Unmarshal(response.Result, &msg); err != nil {
-			return fmt.Errorf("decode rich message: %w", err)
+			return retry.Permanent(fmt.Errorf("decode rich message: %w", err))
 		}
 		if msg.MessageID <= 0 {
-			return errors.New("tgclient: rich message has no confirmed message ID")
+			return retry.Permanent(errors.New("tgclient: rich message has no confirmed message ID"))
 		}
 		sent = &msg
 		return nil
@@ -174,6 +188,9 @@ type richTransportError struct {
 }
 
 func (e *richTransportError) Error() string {
+	if e.token == "" {
+		return e.cause.Error()
+	}
 	return strings.ReplaceAll(e.cause.Error(), e.token, "[REDACTED]")
 }
 func (e *richTransportError) Unwrap() error { return e.cause }

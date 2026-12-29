@@ -474,3 +474,47 @@ func TestIsMember(t *testing.T) {
 		t.Error("member reported as absent")
 	}
 }
+
+func TestDisplayNameTrimsWhitespaceFirstName(t *testing.T) {
+	got := displayName(membership.Member{
+		UserID:    1,
+		FirstName: "   \t  ",
+		Username:  "alice",
+		KnownVia:  membership.SourceMessage,
+	})
+	if got != "alice" {
+		t.Fatalf("whitespace-only FirstName must fall back to username, got %q", got)
+	}
+}
+
+type ctxCheckingMarkers struct {
+	*fakeMarkers
+	clearCtxErr error
+}
+
+func (m *ctxCheckingMarkers) ClearGreeted(ctx context.Context, absChatID, userID int64, day string) error {
+	m.clearCtxErr = ctx.Err()
+	return m.fakeMarkers.ClearGreeted(ctx, absChatID, userID, day)
+}
+
+func TestSendChunkRollbackSurvivesCancelledCtx(t *testing.T) {
+	store := oneMemberStore()
+	api := newFakeAPI()
+	ctx, cancel := context.WithCancel(context.Background())
+	api.sendErr = context.Canceled
+	cancel()
+
+	markers := &ctxCheckingMarkers{fakeMarkers: newFakeMarkers()}
+	now := at(2026, time.October, 27, 10)
+	svc := NewService(store, api, markers,
+		slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Config{Now: func() time.Time { return now }})
+
+	ok := svc.sendChunk(ctx, 100, "2026-10-27", []candidate{{userID: 1, name: "Алиса"}}, now)
+	if ok {
+		t.Fatal("expected sendChunk to return false on error")
+	}
+	if markers.clearCtxErr != nil {
+		t.Fatalf("ClearGreeted rollback must use non-cancelled context, got ctx.Err()=%v", markers.clearCtxErr)
+	}
+}

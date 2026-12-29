@@ -45,12 +45,19 @@ func NormalizeName(name string) string {
 // Score is the max of those three sub-scores. The slice is sorted by
 // Exact, descending Score, then case-insensitive Name. The caller is
 // free to truncate (the UI shows at most three).
+func serviceKey(svc Service) string {
+	if svc.NameKey != "" {
+		return svc.NameKey
+	}
+	return NormalizeName(svc.Name)
+}
+
 func MatchServices(submitted string, services []Service) []Match {
 	q := NormalizeName(submitted)
 	qTokens := tokens(submitted)
 	var out []Match
 	for _, svc := range services {
-		if q != "" && svc.NameKey == q {
+		if q != "" && serviceKey(svc) == q {
 			out = append(out, Match{Service: svc, Exact: true, Score: 1.0})
 			continue
 		}
@@ -67,7 +74,7 @@ func MatchServices(submitted string, services []Service) []Match {
 // normalized query and one service, and reports whether the candidate
 // clears any of the qualifying thresholds.
 func fuzzyScore(q string, qTokens map[string]struct{}, svc Service) (float64, bool) {
-	s := svc.NameKey
+	s := serviceKey(svc)
 	if q == "" || s == "" {
 		return 0, false
 	}

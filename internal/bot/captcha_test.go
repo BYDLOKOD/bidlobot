@@ -135,8 +135,8 @@ func TestCaptchaChatMemberHandlerFiresOnNewJoin(t *testing.T) {
 	}
 }
 
-// TestCaptchaChatMemberHandlerIgnoresUnmute: restricted -> member is the
-// service's own unmute path and MUST NOT re-captcha (else an infinite loop).
+// TestCaptchaChatMemberHandlerIgnoresUnmute: restricted(is_member=true) ->
+// member is the service's own unmute path and MUST NOT re-captcha.
 func TestCaptchaChatMemberHandlerIgnoresUnmute(t *testing.T) {
 	t.Parallel()
 	svc, _, api := newCaptchaSvc(t)
@@ -144,14 +144,49 @@ func TestCaptchaChatMemberHandlerIgnoresUnmute(t *testing.T) {
 
 	user := telego.User{ID: 100, FirstName: "Alice"}
 	cmu := supergroupJoinUpdate(
-		&telego.ChatMemberRestricted{User: user},
+		&telego.ChatMemberRestricted{User: user, IsMember: true},
 		&telego.ChatMemberMember{User: user},
 	)
 	if err := h(&th.Context{}, cmu); err != nil {
 		t.Fatalf("handler: %v", err)
 	}
 	if got := len(api.Messages); got != 0 {
-		t.Fatalf("restricted->member must not post a captcha, got %d messages", got)
+		t.Fatalf("restricted(is_member=true)->member must not post a captcha, got %d messages", got)
+	}
+}
+
+// TestCaptchaChatMemberHandlerFiresOnRestrictedNonMemberRejoin verifies
+// that a previously restricted user who left (is_member=false) and
+// rejoins as a member DOES get captchad (no bypass).
+func TestCaptchaChatMemberHandlerFiresOnRestrictedNonMemberRejoin(t *testing.T) {
+	t.Parallel()
+	svc, _, api := newCaptchaSvc(t)
+	h := captchaChatMemberHandler(svc, discardLogger())
+
+	user := telego.User{ID: 100, FirstName: "Alice"}
+	cmu := supergroupJoinUpdate(
+		&telego.ChatMemberRestricted{User: user, IsMember: false},
+		&telego.ChatMemberMember{User: user},
+	)
+	if err := h(&th.Context{}, cmu); err != nil {
+		t.Fatalf("handler: %v", err)
+	}
+	if got := len(api.Messages); got != 1 {
+		t.Fatalf("restricted(is_member=false)->member must post captcha, got %d messages", got)
+	}
+}
+
+func TestCaptchaCallbackMalformedAnswersSpinner(t *testing.T) {
+	t.Parallel()
+	svc, _, api := newCaptchaSvc(t)
+	cbH := captchaCallbackHandler(svc, discardLogger())
+	for _, bad := range []string{"cap:bad", "cap:ans:id:notanint"} {
+		if err := cbH(&th.Context{}, telego.CallbackQuery{ID: "q-" + bad, Data: bad}); err != nil {
+			t.Fatalf("malformed callback %q returned error: %v", bad, err)
+		}
+	}
+	if got := api.CallCount("AnswerCallbackQuery"); got != 2 {
+		t.Fatalf("expected AnswerCallbackQuery for both malformed callbacks, got %d", got)
 	}
 }
 

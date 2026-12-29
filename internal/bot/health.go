@@ -91,6 +91,9 @@ type HealthServer struct {
 	addr     string
 	log      *slog.Logger
 
+	mu       sync.Mutex
+	started  bool
+	stopped  bool
 	stopOnce sync.Once
 	doneCh   chan struct{}
 }
@@ -146,8 +149,17 @@ func newHealthServer(port int, log *slog.Logger, hc *healthChecker) (*HealthServ
 	}, nil
 }
 
-// Start runs the HTTP server in a background goroutine.
+// Start runs the HTTP server in a background goroutine. Safe against a
+// concurrent or prior Stop call.
 func (h *HealthServer) Start() {
+	h.mu.Lock()
+	if h.started || h.stopped {
+		h.mu.Unlock()
+		return
+	}
+	h.started = true
+	h.mu.Unlock()
+
 	go func() {
 		defer close(h.doneCh)
 		err := h.srv.Serve(h.listener)
@@ -159,9 +171,18 @@ func (h *HealthServer) Start() {
 }
 
 // Stop performs a graceful shutdown with a fixed deadline. Safe to call
-// multiple times.
+// multiple times or even if Start was never called.
 func (h *HealthServer) Stop() {
 	h.stopOnce.Do(func() {
+		h.mu.Lock()
+		h.stopped = true
+		wasStarted := h.started
+		h.mu.Unlock()
+
+		if !wasStarted {
+			_ = h.listener.Close()
+			return
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if err := h.srv.Shutdown(ctx); err != nil {

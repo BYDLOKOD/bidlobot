@@ -3,7 +3,7 @@ id: xpost
 kind: spec
 touches: internal/bot/xpost.go
 written: 2026-08-16
-updated: 2026-10-16
+updated: 2026-12-29
 ---
 
 # X/Twitter post repost (`xpost`)

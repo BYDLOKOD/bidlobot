@@ -84,4 +84,14 @@ func TestMatchServices(t *testing.T) {
 			t.Fatalf("expected exact match first, got %+v", got)
 		}
 	})
+
+	t.Run("missing NameKey falls back to NormalizeName", func(t *testing.T) {
+		svcs := []Service{
+			{ID: 42, Name: "ZAI Coding Plan"}, // NameKey intentionally empty
+		}
+		got := MatchServices("z.ai coding-plan", svcs)
+		if len(got) == 0 || !got[0].Exact || got[0].Service.ID != 42 {
+			t.Fatalf("expected exact match via NormalizeName fallback, got %+v", got)
+		}
+	})
 }

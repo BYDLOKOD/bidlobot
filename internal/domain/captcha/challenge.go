@@ -30,8 +30,9 @@ type Challenge struct {
 	CorrectAnswer int       `json:"correct_answer"` // 10
 	Answers       []int     `json:"answers"`        // shuffled, one == CorrectAnswer
 	CreatedAt     time.Time `json:"created_at"`
-	ExpiresAt     time.Time `json:"expires_at"` // CreatedAt + timeout
-	MessageID     int       `json:"message_id"` // the posted group message (for edit on solve/timeout)
+	ExpiresAt     time.Time `json:"expires_at"`       // CreatedAt + timeout
+	MessageID     int       `json:"message_id"`       // the posted group message (for edit on solve/timeout)
+	Failed        bool      `json:"failed,omitempty"` // true after a wrong answer whose kick failed and awaits sweeper retry
 }
 
 // Generate builds a fresh "a + b = ?" challenge. timeout sets ExpiresAt.

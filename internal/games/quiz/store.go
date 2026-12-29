@@ -30,18 +30,30 @@ type Store interface {
 	TopByChat(ctx context.Context, absChatID int64, limit int) ([]Entry, error)
 }
 
-// ActiveQuizzes tracks in-flight quiz messages keyed by Telegram
-// message_id. Solving a quiz is "first correct tap wins"; the rest of
+const (
+	defaultActiveQuizTTL = 2 * time.Hour
+	maxActiveQuizzes     = 512
+)
+
+type quizKey struct {
+	absChatID int64
+	messageID int64
+}
+
+// ActiveQuizzes tracks in-flight quiz messages keyed by (absChatID,
+// messageID). Solving a quiz is "first correct tap wins"; the rest of
 // the buttons either show a "wrong guess" toast or, after the quiz is
 // solved, an "already solved" toast.
 //
-// State lives only in memory. A bot restart cancels in-flight quizzes
-// (the buttons keep working but no leaderboard credit is awarded).
-// Acceptable trade-off: a code quiz in a 200-member chat resolves in
-// seconds.
+// State lives only in memory with a TTL and hard cap so abandoned
+// quizzes cannot leak memory. Get returns a value copy so callers never
+// race with MarkSolved.
 type ActiveQuizzes struct {
 	mu    sync.Mutex
-	byMsg map[int64]*ActiveQuiz // key: messageID
+	byMsg map[quizKey]ActiveQuiz
+	ttl   time.Duration
+	cap   int
+	now   func() time.Time
 }
 
 // ActiveQuiz captures everything the callback handler needs to validate
@@ -57,37 +69,78 @@ type ActiveQuiz struct {
 	WinnerName string // display name of the winner
 }
 
-func NewActiveQuizzes() *ActiveQuizzes {
-	return &ActiveQuizzes{byMsg: make(map[int64]*ActiveQuiz)}
+func cloneActiveQuiz(q ActiveQuiz) ActiveQuiz {
+	if len(q.Options) > 0 {
+		opts := make([]Lang, len(q.Options))
+		copy(opts, q.Options)
+		q.Options = opts
+	}
+	return q
 }
 
-// Register inserts a quiz keyed by message_id. Overwrites any prior
-// entry with the same key (which would only happen on a wildly
-// improbable Telegram message_id collision).
+func NewActiveQuizzes() *ActiveQuizzes {
+	return &ActiveQuizzes{
+		byMsg: make(map[quizKey]ActiveQuiz),
+		ttl:   defaultActiveQuizTTL,
+		cap:   maxActiveQuizzes,
+		now:   func() time.Time { return time.Now().UTC() },
+	}
+}
+
+// Register inserts a quiz keyed by (AbsChatID, MessageID). Expired
+// quizzes are pruned and oldest entries are evicted if the cap is hit.
 func (a *ActiveQuizzes) Register(q *ActiveQuiz) {
 	if q == nil || q.MessageID == 0 {
 		return
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.byMsg[q.MessageID] = q
+
+	now := a.now()
+	cp := cloneActiveQuiz(*q)
+	if cp.StartedAt.IsZero() {
+		cp.StartedAt = now
+	}
+	a.pruneLocked(now)
+
+	k := quizKey{absChatID: cp.AbsChatID, messageID: cp.MessageID}
+	if _, exists := a.byMsg[k]; !exists && a.cap > 0 && len(a.byMsg) >= a.cap {
+		a.evictOldestLocked()
+	}
+	a.byMsg[k] = cp
 }
 
-// Get returns the active quiz for a message_id, or nil if not tracked.
-func (a *ActiveQuizzes) Get(messageID int64) *ActiveQuiz {
+// Get returns a copy of the active quiz for (absChatID, messageID), or
+// nil if not tracked or expired.
+func (a *ActiveQuizzes) Get(absChatID, messageID int64) *ActiveQuiz {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.byMsg[messageID]
+	k := quizKey{absChatID: absChatID, messageID: messageID}
+	q, ok := a.byMsg[k]
+	if !ok {
+		return nil
+	}
+	if a.isExpiredLocked(q, a.now()) {
+		delete(a.byMsg, k)
+		return nil
+	}
+	cp := cloneActiveQuiz(q)
+	return &cp
 }
 
 // MarkSolved atomically marks the quiz as solved by userID/name. Returns
 // true if the caller is the first solver, false if someone else got
-// there first.
-func (a *ActiveQuizzes) MarkSolved(messageID int64, userID int64, displayName string) bool {
+// there first or the quiz is absent/expired.
+func (a *ActiveQuizzes) MarkSolved(absChatID, messageID, userID int64, displayName string) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	q, ok := a.byMsg[messageID]
+	k := quizKey{absChatID: absChatID, messageID: messageID}
+	q, ok := a.byMsg[k]
 	if !ok {
+		return false
+	}
+	if a.isExpiredLocked(q, a.now()) {
+		delete(a.byMsg, k)
 		return false
 	}
 	if q.WinnerID != 0 {
@@ -95,20 +148,51 @@ func (a *ActiveQuizzes) MarkSolved(messageID int64, userID int64, displayName st
 	}
 	q.WinnerID = userID
 	q.WinnerName = displayName
+	a.byMsg[k] = q
 	return true
 }
 
 // Forget removes a tracked quiz. Called when the quiz is solved (or
 // when explicit cleanup wants to reclaim the memory).
-func (a *ActiveQuizzes) Forget(messageID int64) {
+func (a *ActiveQuizzes) Forget(absChatID, messageID int64) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	delete(a.byMsg, messageID)
+	delete(a.byMsg, quizKey{absChatID: absChatID, messageID: messageID})
 }
 
-// Active returns the count of in-flight quizzes. Mostly for tests.
+// Active returns the count of non-expired in-flight quizzes.
 func (a *ActiveQuizzes) Active() int {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	a.pruneLocked(a.now())
 	return len(a.byMsg)
+}
+
+func (a *ActiveQuizzes) isExpiredLocked(q ActiveQuiz, now time.Time) bool {
+	return a.ttl > 0 && !q.StartedAt.IsZero() && now.Sub(q.StartedAt) > a.ttl
+}
+
+func (a *ActiveQuizzes) pruneLocked(now time.Time) {
+	if a.ttl <= 0 {
+		return
+	}
+	for k, q := range a.byMsg {
+		if a.isExpiredLocked(q, now) {
+			delete(a.byMsg, k)
+		}
+	}
+}
+
+func (a *ActiveQuizzes) evictOldestLocked() {
+	var oldestKey quizKey
+	var oldestAt time.Time
+	first := true
+	for k, q := range a.byMsg {
+		if first || q.StartedAt.Before(oldestAt) {
+			oldestKey, oldestAt, first = k, q.StartedAt, false
+		}
+	}
+	if !first {
+		delete(a.byMsg, oldestKey)
+	}
 }

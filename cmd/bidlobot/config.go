@@ -11,8 +11,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/veschin/bidlobot/internal/domain/cleanup"
 )
 
 // Config bundles every operator-supplied input. Loading from env is split
@@ -22,26 +20,16 @@ type Config struct {
 	DBPath   string
 	LogLevel string // debug|info|warn|error
 
-	// --- inactive-cleanup campaign tuning ---
-	//
-	// The campaign is started per-chat by the DM `/cleanup` command, not
-	// by env. These only tune how the daily public lifecycle paces once
-	// an admin has started it. Raw strings kept beside parsed values so
-	// --check-config can report a bad value precisely.
-	CleanupDailyAtRaw string // "HH:MM" UTC - when the daily tick fires
-	CleanupDailyAtMin int    // minutes past 00:00 UTC; -1 = unparseable
-	CleanupGraceRaw   string // tag->kick delay, e.g. "72h"
-	CleanupGrace      time.Duration
-	CleanupDailyBatch int // max members tagged per chat per daily run
-
 	// Chat summarization via Pi/OMP with DeepSeek V4 Flash. The Pi
 	// binary must be on $PATH and the model selector is fully qualified.
 	// PIBinary defaults to "omp"; PIModel defaults to
 	// "deepseek/deepseek-v4-flash". The bot always starts with summarization
 	// enabled (the Pi binary is validated at startup); no API keys are
 	// accepted from BidloBot config - the Pi CLI carries its own credential.
-	PIBinary string
-	PIModel  string
+	PIBinary    string
+	PIModel     string
+	piBinarySet bool
+	piModelSet  bool
 
 	// Instagram repost egress. Instagram is blocked outright on some ISPs
 	// and many posts answer an anonymous client with a login wall, so the
@@ -57,55 +45,66 @@ type Config struct {
 	// LeaveChat. Must be a positive int64. Zero rejects all admission.
 	BotOwnerID int64
 
-	// Captcha for new chat members (opt-in). When CaptchaEnabled is false
-	// (the default) the bot runs exactly as before - no join messages, no
-	// buttons, no sweep. CaptchaTimeoutRaw is kept beside the parsed
-	// CaptchaTimeout so --check-config can report a bad value precisely.
+	// Captcha for new chat members (opt-in). Raw strings are kept beside
+	// parsed values so --check-config fails closed on typos.
+	CaptchaEnabledRaw string
 	CaptchaEnabled    bool
 	CaptchaTimeoutRaw string
 	CaptchaTimeout    time.Duration
 
 	// Birthday greetings (opt-in). The daily job reads the Telegram
 	// profile birth date via getChat and posts one greeting per chat.
-	BirthdayEnabled bool
+	BirthdayEnabledRaw string
+	BirthdayEnabled    bool
 }
 
 // loadConfig reads Config from environment without performing validation.
 // Validation happens in [Config.Validate] so the operator can also call
 // it via --check-config.
 func loadConfig() Config {
-	atRaw := envOr("CLEANUP_DAILY_AT", "10:00")
-	graceRaw := envOr("CLEANUP_GRACE", "72h")
-
-	grace, _ := cleanup.ParsePeriod(graceRaw)
-
 	captchaTimeoutRaw := envOr("CAPTCHA_TIMEOUT", "1m")
 	captchaTimeout, _ := time.ParseDuration(captchaTimeoutRaw)
+
+	captchaRaw := os.Getenv("CAPTCHA_ENABLED")
+	captchaEnabled, _ := parseBoolStrict(captchaRaw, false)
+
+	birthdayRaw := os.Getenv("BIRTHDAY_ENABLED")
+	birthdayEnabled, _ := parseBoolStrict(birthdayRaw, false)
+
+	piBinRaw, piBinSet := os.LookupEnv("PI_BINARY")
+	piBinary := strings.TrimSpace(piBinRaw)
+	if !piBinSet {
+		piBinary = "omp"
+	}
+
+	piModelRaw, piModelSet := os.LookupEnv("PI_MODEL")
+	piModel := strings.TrimSpace(piModelRaw)
+	if !piModelSet {
+		piModel = "deepseek/deepseek-v4-flash"
+	}
 
 	return Config{
 		Token:    os.Getenv("TG_BOT_TOKEN"),
 		DBPath:   envOr("DB_PATH", "./data"),
 		LogLevel: envOr("LOG_LEVEL", "info"),
 
-		CleanupDailyAtRaw: atRaw,
-		CleanupDailyAtMin: parseHHMM(atRaw),
-		CleanupGraceRaw:   graceRaw,
-		CleanupGrace:      grace,
-		CleanupDailyBatch: envInt("CLEANUP_DAILY_BATCH", 15),
-
-		PIBinary: envOr("PI_BINARY", "omp"),
-		PIModel:  envOr("PI_MODEL", "deepseek/deepseek-v4-flash"),
+		PIBinary:    piBinary,
+		PIModel:     piModel,
+		piBinarySet: piBinSet,
+		piModelSet:  piModelSet,
 
 		InstagramProxy:   envOr("INSTAGRAM_PROXY", ""),
 		InstagramCookies: envOr("INSTAGRAM_COOKIES", ""),
 
 		BotOwnerID: parseOwnerID(os.Getenv("BOT_OWNER_ID")),
 
-		CaptchaEnabled:    envBool("CAPTCHA_ENABLED", false),
+		CaptchaEnabledRaw: captchaRaw,
+		CaptchaEnabled:    captchaEnabled,
 		CaptchaTimeoutRaw: captchaTimeoutRaw,
 		CaptchaTimeout:    captchaTimeout,
 
-		BirthdayEnabled: envBool("BIRTHDAY_ENABLED", false),
+		BirthdayEnabledRaw: birthdayRaw,
+		BirthdayEnabled:    birthdayEnabled,
 	}
 }
 
@@ -119,38 +118,18 @@ func parseOwnerID(raw string) int64 {
 	return v
 }
 
-// parseHHMM turns "HH:MM" (24h, UTC) into minutes past midnight, or -1
-// when malformed / out of range.
-func parseHHMM(s string) int {
-	t, err := time.Parse("15:04", strings.TrimSpace(s))
-	if err != nil {
-		return -1
-	}
-	return t.Hour()*60 + t.Minute()
-}
-
-func envBool(key string, fallback bool) bool {
-	v := strings.TrimSpace(strings.ToLower(os.Getenv(key)))
+func parseBoolStrict(raw string, fallback bool) (bool, error) {
+	v := strings.TrimSpace(strings.ToLower(raw))
 	switch v {
 	case "":
-		return fallback
+		return fallback, nil
 	case "1", "true", "yes", "on":
-		return true
+		return true, nil
+	case "0", "false", "no", "off":
+		return false, nil
 	default:
-		return false
+		return false, fmt.Errorf("invalid boolean %q (want true|false|1|0|yes|no|on|off)", raw)
 	}
-}
-
-func envInt(key string, fallback int) int {
-	v := strings.TrimSpace(os.Getenv(key))
-	if v == "" {
-		return fallback
-	}
-	n, err := strconv.Atoi(v)
-	if err != nil {
-		return fallback
-	}
-	return n
 }
 
 // tokenRegexp mirrors telego's accepted token format: numeric bot id,
@@ -185,22 +164,24 @@ func (c Config) Validate() error {
 		errs = append(errs, fmt.Errorf("LOG_LEVEL: must be one of debug|info|warn|error, got %q", c.LogLevel))
 	}
 
-	// The campaign is command-driven (no enable flag); the daily
-	// scheduler is always live, so these tunables are always validated.
-	// They have safe defaults, so an error only fires when the operator
-	// set a bad value explicitly.
-	// Zero / empty means "unset" - safe defaults apply downstream
-	// (gracekick.Config.normalized + AttachDailyCleanup). Only an
-	// explicitly-supplied bad value is an error.
-	if c.CleanupDailyAtMin < 0 {
-		errs = append(errs, fmt.Errorf("CLEANUP_DAILY_AT: must be HH:MM 24h UTC, got %q", c.CleanupDailyAtRaw))
+	if c.piBinarySet && strings.TrimSpace(c.PIBinary) == "" {
+		errs = append(errs, errors.New("PI_BINARY: must not be empty when set"))
 	}
-	if c.CleanupGraceRaw != "" && (c.CleanupGrace < time.Hour || c.CleanupGrace > 30*24*time.Hour) {
-		errs = append(errs, fmt.Errorf("CLEANUP_GRACE: must parse to 1h..720h, got %q", c.CleanupGraceRaw))
+	if c.piModelSet && strings.TrimSpace(c.PIModel) == "" {
+		errs = append(errs, errors.New("PI_MODEL: must not be empty when set"))
 	}
-	if c.CleanupDailyBatch != 0 && (c.CleanupDailyBatch < 1 || c.CleanupDailyBatch > 50) {
-		errs = append(errs, fmt.Errorf("CLEANUP_DAILY_BATCH: must be 1..50, got %d", c.CleanupDailyBatch))
+
+	if c.CaptchaEnabledRaw != "" {
+		if _, err := parseBoolStrict(c.CaptchaEnabledRaw, false); err != nil {
+			errs = append(errs, fmt.Errorf("CAPTCHA_ENABLED: %w", err))
+		}
 	}
+	if c.BirthdayEnabledRaw != "" {
+		if _, err := parseBoolStrict(c.BirthdayEnabledRaw, false); err != nil {
+			errs = append(errs, fmt.Errorf("BIRTHDAY_ENABLED: %w", err))
+		}
+	}
+
 	if c.CaptchaEnabled {
 		// CaptchaTimeout is parsed in loadConfig; a zero value means the
 		// raw string did not parse. Range 1m..30m: below 1m a human
@@ -294,9 +275,6 @@ func checkWritable(dir string) error {
 	name := probe.Name()
 	probe.Close()
 	if err := os.Remove(name); err != nil {
-		// Treat unable to delete as warning - the file exists which means
-		// we can write, but we have left litter. Log via the returned
-		// err so the operator notices.
 		return fmt.Errorf("write probe %s: created but could not remove: %w", name, err)
 	}
 	return nil

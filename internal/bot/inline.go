@@ -63,6 +63,7 @@ func (s *InlineService) SetGameRouter(r InlineGameRouter) { s.gameRouter = r }
 func (a *App) AttachMemberMenus(db *bolt.DB, botID int64) {
 	members := a.memberSvc.Store()
 	a.inlineSvc.inactivity = newInactivityMenu(a.sender, members, db)
+	a.inlineSvc.inactivity.admins = a.adminCache
 	a.inlineSvc.professions = newProfessionsMenu(a.sender, members, db)
 	a.inlineSvc.professions.botID = botID
 }
@@ -282,7 +283,6 @@ func toResults(cmds []inlineCommand) []telego.InlineQueryResult {
 			Description: c.description,
 			InputMessageContent: &telego.InputTextMessageContent{
 				MessageText: c.send,
-				ParseMode:   telego.ModeHTML,
 			},
 		}
 		results = append(results, article)

@@ -30,6 +30,10 @@ func EstimateTokens(s string) int {
 // newline we add per transcript line, independent of body length.
 const perEntryOverheadTokens = 8
 
+// moscowTZ formats transcript timestamps in Moscow time (UTC+3), matching
+// the time zone displayed in the summary header.
+var moscowTZ = time.FixedZone("MSK", 3*60*60)
+
 // systemPrompt instructs the model to produce a relevance-weighted Russian
 // catch-up digest, not an exhaustive topic catalog. Plain text is required:
 // the output is posted into a public group and the model is untrusted.
@@ -84,7 +88,14 @@ func BuildPrompt(entries []Entry, requested, available, budgetTokens int, questi
 		return BuildResult{Requested: requested, Available: available}, false
 	}
 	sysTok := EstimateTokens(systemPrompt)
-	used := sysTok + EstimateTokens("Transcript message count: "+strconv.Itoa(len(entries))+"\n")
+	q := strings.TrimSpace(questions)
+	qBlock := ""
+	qTok := 0
+	if q != "" {
+		qBlock = "\n---\n" + sanitizeLine(q) + "\n"
+		qTok = EstimateTokens(qBlock)
+	}
+	used := sysTok + EstimateTokens("Transcript message count: "+strconv.Itoa(len(entries))+"\n") + qTok
 	// Index of the oldest entry we keep; default to "all of them".
 	start := 0
 	for i := len(entries) - 1; i >= 0; i-- {
@@ -101,7 +112,7 @@ func BuildPrompt(entries []Entry, requested, available, budgetTokens int, questi
 		// it and let the provider's own limit be the final arbiter.
 		kept = entries[len(entries)-1:]
 		start = len(entries) - 1
-		used = sysTok + EstimateTokens("Transcript message count: 1\n") + EstimateTokens(kept[0].Text) + EstimateTokens(kept[0].Name) + perEntryOverheadTokens
+		used = sysTok + EstimateTokens("Transcript message count: 1\n") + qTok + EstimateTokens(kept[0].Text) + EstimateTokens(kept[0].Name) + perEntryOverheadTokens
 	}
 
 	var sb strings.Builder
@@ -111,16 +122,14 @@ func BuildPrompt(entries []Entry, requested, available, budgetTokens int, questi
 	for _, e := range kept {
 		sb.WriteString(sanitizeLine(e.Name))
 		sb.WriteString(" [")
-		sb.WriteString(e.TS.Format("15:04"))
+		sb.WriteString(e.TS.In(moscowTZ).Format("15:04"))
 		sb.WriteString("] ")
 		sb.WriteString(sanitizeLine(e.Text))
 		sb.WriteByte('\n')
 	}
 
-	if q := strings.TrimSpace(questions); q != "" {
-		sb.WriteString("\n---\n")
-		sb.WriteString(sanitizeLine(q))
-		sb.WriteByte('\n')
+	if qBlock != "" {
+		sb.WriteString(qBlock)
 	}
 
 	return BuildResult{

@@ -53,16 +53,43 @@ type activeTrivia struct {
 	WinnerName string
 }
 
-// activeTrivias tracks in-flight trivia questions keyed by message_id.
-// Same shape and concurrency contract as quiz.ActiveQuizzes; kept local
-// to the bot package so the quiz domain package is not modified.
+const (
+	defaultActiveTriviaTTL = 2 * time.Hour
+	maxActiveTrivias       = 512
+)
+
+type triviaKey struct {
+	absChatID int64
+	messageID int64
+}
+
+func cloneActiveTrivia(q activeTrivia) activeTrivia {
+	if len(q.Options) > 0 {
+		opts := make([]string, len(q.Options))
+		copy(opts, q.Options)
+		q.Options = opts
+	}
+	return q
+}
+
+// activeTrivias tracks in-flight trivia questions keyed by (absChatID,
+// messageID) with value-copy reads, TTL expiry, and a hard cap so
+// abandoned trivia messages cannot race or leak memory.
 type activeTrivias struct {
 	mu    sync.Mutex
-	byMsg map[int64]*activeTrivia
+	byMsg map[triviaKey]activeTrivia
+	ttl   time.Duration
+	cap   int
+	now   func() time.Time
 }
 
 func newActiveTrivias() *activeTrivias {
-	return &activeTrivias{byMsg: make(map[int64]*activeTrivia)}
+	return &activeTrivias{
+		byMsg: make(map[triviaKey]activeTrivia),
+		ttl:   defaultActiveTriviaTTL,
+		cap:   maxActiveTrivias,
+		now:   func() time.Time { return time.Now().UTC() },
+	}
 }
 
 func (a *activeTrivias) register(q *activeTrivia) {
@@ -71,39 +98,98 @@ func (a *activeTrivias) register(q *activeTrivia) {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.byMsg[q.MessageID] = q
+	now := a.now()
+	cp := cloneActiveTrivia(*q)
+	if cp.StartedAt.IsZero() {
+		cp.StartedAt = now
+	}
+	a.pruneLocked(now)
+	k := triviaKey{absChatID: cp.AbsChatID, messageID: cp.MessageID}
+	if _, exists := a.byMsg[k]; !exists && a.cap > 0 && len(a.byMsg) >= a.cap {
+		a.evictOldestLocked()
+	}
+	a.byMsg[k] = cp
 }
 
-func (a *activeTrivias) get(messageID int64) *activeTrivia {
+func (a *activeTrivias) get(absChatID, messageID int64) *activeTrivia {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.byMsg[messageID]
+	k := triviaKey{absChatID: absChatID, messageID: messageID}
+	q, ok := a.byMsg[k]
+	if !ok {
+		return nil
+	}
+	if a.isExpiredLocked(q, a.now()) {
+		delete(a.byMsg, k)
+		return nil
+	}
+	cp := cloneActiveTrivia(q)
+	return &cp
 }
 
 // markSolved atomically records the first solver. Returns true only for
 // the first caller.
-func (a *activeTrivias) markSolved(messageID, userID int64, name string) bool {
+func (a *activeTrivias) markSolved(absChatID, messageID, userID int64, name string) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	q, ok := a.byMsg[messageID]
-	if !ok || q.WinnerID != 0 {
+	k := triviaKey{absChatID: absChatID, messageID: messageID}
+	q, ok := a.byMsg[k]
+	if !ok {
+		return false
+	}
+	if a.isExpiredLocked(q, a.now()) {
+		delete(a.byMsg, k)
+		return false
+	}
+	if q.WinnerID != 0 {
 		return false
 	}
 	q.WinnerID = userID
 	q.WinnerName = name
+	a.byMsg[k] = q
 	return true
 }
 
-func (a *activeTrivias) forget(messageID int64) {
+func (a *activeTrivias) forget(absChatID, messageID int64) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	delete(a.byMsg, messageID)
+	delete(a.byMsg, triviaKey{absChatID: absChatID, messageID: messageID})
 }
 
 func (a *activeTrivias) active() int {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	a.pruneLocked(a.now())
 	return len(a.byMsg)
+}
+
+func (a *activeTrivias) isExpiredLocked(q activeTrivia, now time.Time) bool {
+	return a.ttl > 0 && !q.StartedAt.IsZero() && now.Sub(q.StartedAt) > a.ttl
+}
+
+func (a *activeTrivias) pruneLocked(now time.Time) {
+	if a.ttl <= 0 {
+		return
+	}
+	for k, q := range a.byMsg {
+		if a.isExpiredLocked(q, now) {
+			delete(a.byMsg, k)
+		}
+	}
+}
+
+func (a *activeTrivias) evictOldestLocked() {
+	var oldestKey triviaKey
+	var oldestAt time.Time
+	first := true
+	for k, q := range a.byMsg {
+		if first || q.StartedAt.Before(oldestAt) {
+			oldestKey, oldestAt, first = k, q.StartedAt, false
+		}
+	}
+	if !first {
+		delete(a.byMsg, oldestKey)
+	}
 }
 
 // TriviaHandler implements "/trivia" and "/trivia top". Question state
@@ -258,8 +344,9 @@ func (h *TriviaHandler) dispatchCallback(ctx context.Context, query telego.Callb
 		return triviaCallbackResponse{Toast: "Сообщение недоступно."}
 	}
 	msgID := int64(query.Message.GetMessageID())
+	absChatID := storage.AbsChatID(query.Message.GetChat().ID)
 
-	q := h.active.get(msgID)
+	q := h.active.get(absChatID, msgID)
 	if q == nil {
 		return triviaCallbackResponse{Toast: "Викторина больше не активна."}
 	}
@@ -283,7 +370,7 @@ func (h *TriviaHandler) dispatchCallback(ctx context.Context, query telego.Callb
 		return triviaCallbackResponse{Toast: "Не верно. Попробуйте ещё раз."}
 	}
 
-	if !h.active.markSolved(msgID, user.ID, display) {
+	if !h.active.markSolved(absChatID, msgID, user.ID, display) {
 		return triviaCallbackResponse{Toast: "Уже ответили."}
 	}
 
@@ -304,7 +391,7 @@ func (h *TriviaHandler) dispatchCallback(ctx context.Context, query telego.Callb
 		// Still announce the win even if the leaderboard write failed.
 	}
 
-	h.active.forget(msgID)
+	h.active.forget(absChatID, msgID)
 
 	correctAnswer := q.Options[q.CorrectIdx]
 	body := fmt.Sprintf(

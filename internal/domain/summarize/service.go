@@ -18,7 +18,6 @@ var ErrBusy = errors.New("summarize: already running for this chat")
 
 type Config struct {
 	InputBudgetTokens int           // transcript token ceiling (default below)
-	MaxOutputTokens   int           // completion cap (default below)
 	CallTimeout       time.Duration // hard ceiling per provider call (default below)
 	GlobalMaxCalls    int           // process-wide cap per GlobalWindow (default below)
 	GlobalWindow      time.Duration // rolling window for GlobalMaxCalls (default below)
@@ -30,7 +29,6 @@ const (
 	// under-counting of code-dense windows (see EstimateTokens). The
 	// admin's N and the buffer cap bind long before this does.
 	defaultInputBudget = 120_000
-	defaultMaxOutput   = 2048
 	defaultCallTimeout = 180 * time.Second
 
 	// Process-wide provider-call ceiling across ALL chats and admins. The
@@ -50,7 +48,6 @@ type Service struct {
 	log *slog.Logger
 
 	inputBudget int
-	maxOutput   int
 	callTimeout time.Duration
 
 	// appCtx is the process lifetime context; background work derives
@@ -79,7 +76,6 @@ func NewService(buf *Buffer, llm *PiRunner, cfg Config, log *slog.Logger) *Servi
 		llm:          llm,
 		log:          log,
 		inputBudget:  cfg.InputBudgetTokens,
-		maxOutput:    cfg.MaxOutputTokens,
 		callTimeout:  cfg.CallTimeout,
 		globalMax:    cfg.GlobalMaxCalls,
 		globalWindow: cfg.GlobalWindow,
@@ -88,9 +84,6 @@ func NewService(buf *Buffer, llm *PiRunner, cfg Config, log *slog.Logger) *Servi
 	}
 	if s.inputBudget <= 0 {
 		s.inputBudget = defaultInputBudget
-	}
-	if s.maxOutput <= 0 {
-		s.maxOutput = defaultMaxOutput
 	}
 	if s.callTimeout <= 0 {
 		s.callTimeout = defaultCallTimeout

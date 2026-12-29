@@ -6,12 +6,15 @@ import (
 	"html"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/mymmrac/telego"
 	th "github.com/mymmrac/telego/telegohandler"
 
 	"github.com/veschin/bidlobot/internal/games/battle"
+	"github.com/veschin/bidlobot/internal/shared"
 	"github.com/veschin/bidlobot/internal/storage"
 )
 
@@ -50,6 +53,9 @@ type BattleHandler struct {
 	// nextID is the function used to generate per-battle IDs; pluggable
 	// so tests can produce deterministic IDs without crypto/rand.
 	nextID func() (string, error)
+
+	stopOnce sync.Once
+	stopCh   chan struct{}
 }
 
 // NewBattleHandler wires the production handler. duration<=0 falls back
@@ -65,7 +71,18 @@ func NewBattleHandler(registry *battle.Registry, bot battleSender, log *slog.Log
 		log:      log,
 		duration: battle.DefaultDuration,
 		nextID:   storage.NewID,
+		stopCh:   make(chan struct{}),
 	}
+}
+
+// Stop cancels any pending battle close timers so shutdown never leaks
+// 60-second timer goroutines. Safe to call multiple times.
+func (h *BattleHandler) Stop() {
+	h.stopOnce.Do(func() {
+		if h.stopCh != nil {
+			close(h.stopCh)
+		}
+	})
 }
 
 // HandleBattle is the th.MessageHandler for "/battle". Validates labels,
@@ -81,7 +98,7 @@ func (h *BattleHandler) HandleBattle(_ *th.Context, msg telego.Message) error {
 	if !ok {
 		return h.replyText(msg.Chat.ID, msg.MessageID, battleHintMessage())
 	}
-	if len(left) > battle.MaxLabelLen || len(right) > battle.MaxLabelLen {
+	if utf8.RuneCountInString(left) > battle.MaxLabelLen || utf8.RuneCountInString(right) > battle.MaxLabelLen {
 		return h.replyText(msg.Chat.ID, msg.MessageID,
 			fmt.Sprintf("Стороны слишком длинные (максимум %d символов на каждую).", battle.MaxLabelLen))
 	}
@@ -102,7 +119,7 @@ func (h *BattleHandler) HandleBattle(_ *th.Context, msg telego.Message) error {
 	h.registry.Add(b)
 
 	header := fmt.Sprintf("\U0001F94A <b>%s vs %s</b>\nГолосуйте реакциями за %s.\nКаждый участник учитывается один раз на сторону.",
-		html.EscapeString(left), html.EscapeString(right), formatBattleWindow(h.duration))
+		html.EscapeString(shared.DefuseMentions(left)), html.EscapeString(shared.DefuseMentions(right)), formatBattleWindow(h.duration))
 	if _, sendErr := h.bot.SendMessage(bgCtx, &telego.SendMessageParams{
 		ChatID:    telego.ChatID{ID: msg.Chat.ID},
 		Text:      header,
@@ -119,7 +136,7 @@ func (h *BattleHandler) HandleBattle(_ *th.Context, msg telego.Message) error {
 
 	leftMsg, err := h.bot.SendMessage(bgCtx, &telego.SendMessageParams{
 		ChatID:    telego.ChatID{ID: msg.Chat.ID},
-		Text:      fmt.Sprintf("За <b>%s</b> - реакция на это сообщение.", html.EscapeString(left)),
+		Text:      fmt.Sprintf("За <b>%s</b> - реакция на это сообщение.", html.EscapeString(shared.DefuseMentions(left))),
 		ParseMode: telego.ModeHTML,
 	})
 	if err != nil {
@@ -131,7 +148,7 @@ func (h *BattleHandler) HandleBattle(_ *th.Context, msg telego.Message) error {
 
 	rightMsg, err := h.bot.SendMessage(bgCtx, &telego.SendMessageParams{
 		ChatID:    telego.ChatID{ID: msg.Chat.ID},
-		Text:      fmt.Sprintf("За <b>%s</b> - реакция на это сообщение.", html.EscapeString(right)),
+		Text:      fmt.Sprintf("За <b>%s</b> - реакция на это сообщение.", html.EscapeString(shared.DefuseMentions(right))),
 		ParseMode: telego.ModeHTML,
 	})
 	if err != nil {
@@ -156,7 +173,12 @@ func (h *BattleHandler) HandleBattle(_ *th.Context, msg telego.Message) error {
 // crashing while a battle is in flight loses it (acceptable for a
 // 60-second window with no real consequences).
 func (h *BattleHandler) runCloseTimer(id string, chatID int64, left, right string, timer <-chan time.Time) {
-	<-timer
+	select {
+	case <-h.stopCh:
+		h.registry.Remove(id)
+		return
+	case <-timer:
+	}
 	b := h.registry.Get(id)
 	if b == nil {
 		// Removed externally (e.g. by tests). Nothing to announce.
@@ -187,11 +209,12 @@ func (h *BattleHandler) ObserveReaction(_ *th.Context, reaction telego.MessageRe
 		// Reaction removed - no decrement, no other side effect.
 		return nil
 	}
-	b, side, ok := h.registry.LookupByMessageID(reaction.MessageID)
+	absChatID := storage.AbsChatID(reaction.Chat.ID)
+	b, side, ok := h.registry.LookupByMessageID(absChatID, reaction.MessageID)
 	if !ok {
 		return nil
 	}
-	if storage.AbsChatID(reaction.Chat.ID) != b.AbsChatID {
+	if absChatID != b.AbsChatID {
 		return nil
 	}
 	now := h.clock.Now()
@@ -215,8 +238,8 @@ func renderBattleResult(r *battle.Result, leftRaw, rightRaw string) string {
 	if right == "" {
 		right = rightRaw
 	}
-	left = html.EscapeString(left)
-	right = html.EscapeString(right)
+	left = html.EscapeString(shared.DefuseMentions(left))
+	right = html.EscapeString(shared.DefuseMentions(right))
 
 	switch {
 	case r.NoVotes:

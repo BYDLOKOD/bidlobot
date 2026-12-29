@@ -9,12 +9,13 @@ import (
 	"log/slog"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/mymmrac/telego"
-	"github.com/mymmrac/telego/telegoutil"
 
 	"github.com/veschin/bidlobot/internal/shared"
+	"github.com/veschin/bidlobot/internal/shared/tgclient"
 	"github.com/veschin/bidlobot/internal/text"
 )
 
@@ -29,12 +30,37 @@ type Service struct {
 	api     shared.TelegramAPI
 	log     *slog.Logger
 	timeout time.Duration
+
+	mu        sync.Mutex
+	resolving map[string]struct{}
 }
 
 // NewService wires the store and the rate-limited Telegram client. timeout
 // is how long a newcomer has to answer before the sweeper kicks them.
 func NewService(store Store, api shared.TelegramAPI, log *slog.Logger, timeout time.Duration) *Service {
-	return &Service{store: store, api: api, log: log, timeout: timeout}
+	return &Service{
+		store:     store,
+		api:       api,
+		log:       log,
+		timeout:   timeout,
+		resolving: make(map[string]struct{}),
+	}
+}
+
+func (s *Service) tryClaim(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, busy := s.resolving[id]; busy {
+		return false
+	}
+	s.resolving[id] = struct{}{}
+	return true
+}
+
+func (s *Service) releaseClaim(id string) {
+	s.mu.Lock()
+	delete(s.resolving, id)
+	s.mu.Unlock()
 }
 
 // Timeout returns the configured answer window. App uses it to size the
@@ -104,6 +130,12 @@ func (s *Service) OnJoin(ctx context.Context, user telego.User, signedChatID, ab
 // the button spinner never hangs. Wrong answer: toast + kick (rejoinable).
 // Correct answer: clear + welcome + unmute.
 func (s *Service) OnAnswer(ctx context.Context, query telego.CallbackQuery, challengeID string, answer int) error {
+	if !s.tryClaim(challengeID) {
+		s.answer(ctx, query.ID, text.MsgCaptchaExpired)
+		return nil
+	}
+	defer s.releaseClaim(challengeID)
+
 	c, err := s.store.Get(ctx, challengeID)
 	if err != nil {
 		s.answer(ctx, query.ID, text.MsgCaptchaExpired)
@@ -116,13 +148,25 @@ func (s *Service) OnAnswer(ctx context.Context, query telego.CallbackQuery, chal
 		s.answer(ctx, query.ID, text.MsgCaptchaNotYours)
 		return nil
 	}
+	if c.Failed {
+		s.answer(ctx, query.ID, text.MsgCaptchaWrong)
+		return nil
+	}
 	if answer != c.CorrectAnswer {
 		// Wrong answer: toast, then kick (rejoinable). Same kick sequence
 		// as the timeout sweeper but driven by the callback, not a tick.
 		s.answer(ctx, query.ID, text.MsgCaptchaWrong)
 		if kerr := s.kick(ctx, *c); kerr != nil {
 			s.log.Warn("captcha: wrong-answer kick failed", "challenge", c.ID, "error", kerr)
-			return nil // leave challenge for sweeper retry
+			// Invalidate the challenge immediately so the user cannot
+			// brute-force remaining buttons while waiting for the sweeper.
+			c.Failed = true
+			c.ExpiresAt = time.Now().UTC().Add(-time.Second)
+			if cerr := s.store.Create(ctx, *c); cerr != nil {
+				s.log.Warn("captcha: mark failed challenge error", "challenge", c.ID, "error", cerr)
+			}
+			s.editResolved(ctx, *c, text.MsgCaptchaWrong)
+			return nil
 		}
 		s.editResolved(ctx, *c, fmt.Sprintf(text.MsgCaptchaKicked, renderMention(c.Username, c.FirstName, c.UserID)))
 		if derr := s.store.Delete(ctx, c.ID); derr != nil {
@@ -139,7 +183,11 @@ func (s *Service) OnAnswer(ctx context.Context, query telego.CallbackQuery, chal
 	s.unmute(ctx, c.AbsChatID, c.UserID)
 	s.answer(ctx, query.ID, "") // clear the spinner FIRST so the user is not blocked on the upload
 	// Async best-effort: the gif upload must never block the update loop.
-	shared.Go(s.log, "captcha-welcome", func() { s.sendWelcome(context.Background(), *c) })
+	shared.Go(s.log, "captcha-welcome", func() {
+		wCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		s.sendWelcome(wCtx, *c)
+	})
 	return nil
 }
 
@@ -152,16 +200,28 @@ func (s *Service) Sweep(ctx context.Context, now time.Time) error {
 		return fmt.Errorf("list expired: %w", err)
 	}
 	for _, c := range expired {
-		if kerr := s.kick(ctx, c); kerr != nil {
-			s.log.Warn("captcha sweep: kick failed",
-				"challenge", c.ID, "user_id", c.UserID, "error", kerr)
+		if !s.tryClaim(c.ID) {
 			continue
 		}
-		s.editResolved(ctx, c, fmt.Sprintf(text.MsgCaptchaKicked, renderMention(c.Username, c.FirstName, c.UserID)))
-		if derr := s.store.Delete(ctx, c.ID); derr != nil {
-			s.log.Warn("captcha sweep: delete failed",
-				"challenge", c.ID, "error", derr)
-		}
+		func() {
+			defer s.releaseClaim(c.ID)
+			// Re-verify the challenge still exists in case OnAnswer solved it
+			// just before we claimed it.
+			cur, gerr := s.store.Get(ctx, c.ID)
+			if gerr != nil || cur == nil {
+				return
+			}
+			if kerr := s.kick(ctx, *cur); kerr != nil {
+				s.log.Warn("captcha sweep: kick failed",
+					"challenge", cur.ID, "user_id", cur.UserID, "error", kerr)
+				return
+			}
+			s.editResolved(ctx, *cur, fmt.Sprintf(text.MsgCaptchaKicked, renderMention(cur.Username, cur.FirstName, cur.UserID)))
+			if derr := s.store.Delete(ctx, cur.ID); derr != nil {
+				s.log.Warn("captcha sweep: delete failed",
+					"challenge", cur.ID, "error", derr)
+			}
+		}()
 	}
 	return nil
 }
@@ -241,7 +301,7 @@ func chatDefaultPerms(ctx context.Context, api shared.TelegramAPI, signedID int6
 	if err != nil {
 		return telego.ChatPermissions{}, err
 	}
-	if chat.Permissions != nil {
+	if chat != nil && chat.Permissions != nil {
 		return *chat.Permissions, nil
 	}
 	return sendPerms(true), nil // unrestricted chat: allow everything
@@ -268,12 +328,18 @@ func (s *Service) editResolved(ctx context.Context, c Challenge, body string) {
 func (s *Service) sendWelcome(ctx context.Context, c Challenge) {
 	if _, err := s.api.SendAnimation(ctx, &telego.SendAnimationParams{
 		ChatID:    telego.ChatID{ID: -c.AbsChatID},
-		Animation: telegoutil.FileFromBytes(welcomeAnim, "welcome.mp4"),
+		Animation: tgclient.SeekableBytesFile("welcome.mp4", welcomeAnim),
 		Caption:   fmt.Sprintf(text.MsgCaptchaWelcome, renderMention(c.Username, c.FirstName, c.UserID)),
 		ParseMode: telego.ModeHTML,
 	}); err != nil {
 		s.log.Warn("captcha: welcome animation failed", "challenge", c.ID, "error", err)
 	}
+}
+
+// AnswerExpired answers a malformed or stale captcha callback so the
+// Telegram client button spinner never hangs.
+func (s *Service) AnswerExpired(ctx context.Context, queryID string) {
+	s.answer(ctx, queryID, text.MsgCaptchaExpired)
 }
 
 // answer clears the button spinner, optionally showing a short toast.

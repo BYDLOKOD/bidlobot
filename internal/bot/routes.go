@@ -64,10 +64,6 @@ func registerRoutes(
 
 	sgGroup := bh.Group(supergroupPredicate())
 
-	// Game routes (dice, battle, quiz, 8ball, roast/praise, etc.)
-	// share the supergroup tree so their slash commands and
-	// callbacks coexist with stats/summarize/youtube.
-	registerGameRoutes(bh, sgGroup, a)
 	// Avoid the typed-nil-interface trap: a nil *monthstats.Buffer boxed
 	// into MonthlyIncrementer is a non-nil interface, so pass an untyped
 	// nil when the monthly engine is not wired (e.g. minimal test apps).
@@ -98,6 +94,11 @@ func registerRoutes(
 	if a.summarize != nil {
 		sgGroup.Use(summarizeRecorder(a.summarize))
 	}
+	// Per-update claim flag: when one message contains links from multiple
+	// platforms (YouTube/TikTok/Instagram/X), only the first matching
+	// content middleware claims and deletes+reposts it.
+	sgGroup.Use(contentClaimMiddleware())
+
 	// Runs after the passive observers (membership/stats see the original
 	// human message); it deletes+reposts a YouTube link carrying the si=
 	// share-tracking param. nil-tolerant against a minimal test App.
@@ -113,6 +114,12 @@ func registerRoutes(
 
 	// X post render and media downloads run asynchronously behind one slot.
 	sgGroup.Use(xpostReposter(a))
+
+	// Game routes (dice, battle, quiz, 8ball, roast/praise, etc.) are
+	// registered AFTER all sgGroup.Use(...) observers so every slash
+	// command passes through membership, stats, rep-index, professions,
+	// and summarize observers uniformly.
+	registerGameRoutes(bh, sgGroup, a)
 
 	// Stats stays public: it is read-only, not chat management. Help
 	// stays public so members can discover the bot.
@@ -130,7 +137,7 @@ func registerRoutes(
 	// non-ASCII names so it stays out of the menu). gateMsg shares one
 	// per-user cooldown key across both spellings.
 	sgGroup.HandleMessage(a.gateMsg("summarize", summarizeCooldown, a.handleSummarize), th.CommandEqual("summarize"))
-	sgGroup.HandleMessage(a.gateMsg("summarize", summarizeCooldown, a.handleSummarize), textCommandPredicate("/итог"))
+	sgGroup.HandleMessage(a.gateMsg("summarize", summarizeCooldown, a.handleSummarize), textCommandPredicateFor("/итог", a.botUsername))
 
 	// Referral catalog: /refs lists, /refreg registers, /refreport is
 	// admin moderation. The /ref and /ref-reg aliases share one
@@ -141,9 +148,9 @@ func registerRoutes(
 	// traffic.
 	if a.referrals != nil {
 		sgGroup.HandleMessage(a.gateMsg("refs", 5*time.Second, a.referrals.HandleList), th.CommandEqual("refs"))
-		sgGroup.HandleMessage(a.gateMsg("refs", 5*time.Second, a.referrals.HandleList), textCommandPredicate("/ref"))
+		sgGroup.HandleMessage(a.gateMsg("refs", 5*time.Second, a.referrals.HandleList), textCommandPredicateFor("/ref", a.botUsername))
 		sgGroup.HandleMessage(a.gateMsg("refreg", 5*time.Second, a.referrals.HandleRegister), th.CommandEqual("refreg"))
-		sgGroup.HandleMessage(a.gateMsg("refreg", 5*time.Second, a.referrals.HandleRegister), textCommandPredicate("/ref-reg"))
+		sgGroup.HandleMessage(a.gateMsg("refreg", 5*time.Second, a.referrals.HandleRegister), textCommandPredicateFor("/ref-reg", a.botUsername))
 		sgGroup.HandleMessage(a.gateMsg("refreport", 5*time.Second, a.referrals.HandleReport), th.CommandEqual("refreport"))
 		sgGroup.HandleMessage(a.referrals.HandleRegistrationInput, a.referrals.RegistrationInputPredicate())
 	}
@@ -166,10 +173,9 @@ func registerRoutes(
 		}
 	}
 
-	// Callback ordering matters: feature-specific predicates must precede
-	// the broader ones (captcha before referral before owner chats before
-	// the games "g1:" prefix) - telego routes a callback to the first
-	// matching handler only.
+	// Callback namespaces are disjoint ("g1:", "ina:", "pro:", "cap:",
+	// "rf:", "oc:"). Within "g1:", trivia ("g1:t:") is registered before
+	// quiz ("g1:") inside registerGameRoutes.
 	if a.captchaSvc != nil {
 		bh.HandleCallbackQuery(captchaCallbackHandler(a.captchaSvc, a.log), captchaCallbackPredicate())
 	}
